@@ -79,11 +79,37 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_CINNABAR, "OpenFreeEnergy Cinnabar is not installed")
     def test_explicit_cinnabar_backend_is_exercised_when_installed(self):
-        result = self.rbfe.analyze(
-            self.network(), self.experimental(), backend="cinnabar"
+        network = self.network()
+        # Break one edge so the connected, unequal-uncertainty network has
+        # nonzero cycle closure and tests a genuine weighted compromise.
+        network.loc[5, "DDG_kJ_mol"] += 0.5
+        cycles, _ = self.rbfe.cycle_closure_diagnostics(
+            network, max_cycle_length=4
+        )
+        self.assertTrue((cycles["cc_kJ_mol"] > 0.0).any())
+
+        experimental = self.experimental()
+        numpy_result = self.rbfe.analyze(
+            network, experimental, backend="numpy"
+        )
+        cinnabar_result = self.rbfe.analyze(
+            network, experimental, backend="cinnabar"
         )
 
-        self.assertEqual(result.attrs["estimator"], "OpenFreeEnergy Cinnabar")
+        self.assertEqual(numpy_result.attrs["estimator"], "NumPy weighted least squares")
+        self.assertEqual(cinnabar_result.attrs["estimator"], "OpenFreeEnergy Cinnabar")
+        columns = [
+            "ligand",
+            "DG_calc_kJ_mol",
+            "DG_calc_uncertainty_kJ_mol",
+        ]
+        pd.testing.assert_frame_equal(
+            cinnabar_result[columns],
+            numpy_result[columns],
+            check_exact=False,
+            rtol=1.0e-10,
+            atol=1.0e-10,
+        )
 
     def test_positive_a_to_b_edge_has_positive_reconstructed_difference(self):
         result = self.rbfe.analyze(self.network(), self.experimental())

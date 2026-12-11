@@ -176,3 +176,16 @@ The tests verify formulas, orientation behavior, replacement sampling,
 input validation, network reconstruction, cycle closure, CLI behavior, and the
 committed examples. They do not establish physical convergence of a molecular
 simulation.
+
+The lightweight Python environment skips the optional Cinnabar integration
+test when Cinnabar is absent. To require that backend locally, create and
+activate the supplied Conda environment, then run:
+
+```bash
+python -m tests.require_cinnabar_integration
+python -m unittest discover -s tests -v
+```
+
+CI runs both environments on pull requests and on pushes to `main` and
+`fix/qualstat-issues`. The Conda job fails if either backend dependency is
+unavailable or the explicit Cinnabar integration test is skipped.

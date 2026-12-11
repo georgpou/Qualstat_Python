@@ -234,11 +234,22 @@ mean-aligned output, and both cycle tables.
 python -m unittest discover -s tests -v
 ```
 
+The lightweight Python environment skips the optional Cinnabar integration
+test when Cinnabar is absent. To require and check the explicit backend test,
+create and activate the supplied Conda environment, then run:
+
+```bash
+mamba env create -f environment.yml
+mamba activate qualstat
+python -m tests.require_cinnabar_integration
+python -m unittest discover -s tests -v
+```
+
 The tests cover sign conventions, analytical reconstruction cases, uncertainty
 scaling, arbitrary edge reversals, Cinnabar-reference output, cycle formulas,
-validation, and atomic file handling. The Conda CI job preflights Cinnabar and
-runs a backend-specific integration test, so it cannot pass by silently using
-NumPy instead.
+validation, and atomic file handling. CI runs the lightweight suite and a
+separate Conda suite. The Conda job first checks both Cinnabar imports and
+requires its explicit integration test to run exactly once without a skip.
 
 Further reading:
 
