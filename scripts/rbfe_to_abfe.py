@@ -432,6 +432,23 @@ def _validate_output_paths(inputs: Sequence[Path], outputs: Sequence[Path]) -> N
         raise ValueError("Output files must differ from both input CSV files")
 
 
+def read_inputs(
+    network_path: Path, experimental_path: Path
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read both CSVs while preserving ligand identifiers exactly as written."""
+    network = pd.read_csv(
+        network_path,
+        dtype={"ligand_A": str, "ligand_B": str},
+        keep_default_na=False,
+    )
+    experimental = pd.read_csv(
+        experimental_path,
+        dtype={"ligand": str},
+        keep_default_na=False,
+    )
+    return network, experimental
+
+
 def main() -> None:
     """Read CSV inputs, run the analysis, and write the requested CSV files."""
     parser = argparse.ArgumentParser(
@@ -467,8 +484,7 @@ def main() -> None:
         _validate_output_paths(
             (args.network_csv, args.experimental_csv), requested_paths
         )
-        network = pd.read_csv(args.network_csv)
-        experimental = pd.read_csv(args.experimental_csv)
+        network, experimental = read_inputs(args.network_csv, args.experimental_csv)
         result = analyze(network, experimental, backend=args.backend)
         outputs = [(result, args.output)]
 

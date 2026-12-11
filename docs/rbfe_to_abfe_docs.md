@@ -69,6 +69,10 @@ LIG3,-27.10
 Every network ligand must occur exactly once. Missing, extra, or duplicate
 ligands are rejected.
 
+Ligand identifiers are read as literal strings, so leading zeros and names such
+as `NA` are preserved exactly. QualStat rejects blank identifiers and preserves
+whitespace in nonblank names.
+
 All input and output energies are in kJ/mol.
 
 ## Uncertainty convention

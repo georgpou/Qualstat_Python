@@ -23,8 +23,11 @@ class RbfeToAbfeCliTests(unittest.TestCase):
         experiment = write_csv(directory / "experimental.csv", EXPERIMENTAL_HEADER, experimental)
         return network, experiment
 
-    def run_cli(self, directory: Path, *extra):
-        network, experiment = self.write_inputs(directory)
+    def run_cli(self, directory: Path, *extra, rows=None, experimental=None):
+        """Write the requested input rows and invoke the reconstruction CLI."""
+        network, experiment = self.write_inputs(
+            directory, rows=rows, experimental=experimental
+        )
         output = directory / "calculated_abfe.csv"
         completed = run_python(
             [
@@ -169,6 +172,142 @@ class RbfeToAbfeCliTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertIn("No cycles containing 3-3 ligands were found", completed.stdout)
             self.assertTrue((directory / "calculated_abfe_cycle_closure.csv").read_text(encoding="utf-8").startswith("source,cycle"))
+
+    def test_numeric_looking_and_na_ligand_ids_survive_fitting_and_cycle_reports(self):
+        """Keep literal IDs in fitted results and cycle diagnostics."""
+        cases = [
+            ("literal NA", ["01", "1", "NA"]),
+            ("all numeric-looking", ["01", "1", "2"]),
+        ]
+        for name, ligands in cases:
+            first, second, third = ligands
+            rows = [
+                [first, second, 1.0, 0.2],
+                [second, third, 2.0, 0.3],
+                [third, first, -3.0, 0.4],
+            ]
+            experimental = [
+                [ligand, -10.0 + index] for index, ligand in enumerate(ligands)
+            ]
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                completed, output = self.run_cli(
+                    Path(directory),
+                    "--backend",
+                    "numpy",
+                    "--cycle-closure",
+                    "3",
+                    rows=rows,
+                    experimental=experimental,
+                )
+
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                result = pd.read_csv(
+                    output, dtype={"ligand": str}, keep_default_na=False
+                )
+                self.assertEqual(result["ligand"].tolist(), sorted(ligands))
+
+                cycles = pd.read_csv(
+                    Path(directory) / "calculated_abfe_cycle_closure.csv",
+                    dtype=str,
+                    keep_default_na=False,
+                )
+                self.assertEqual(len(cycles), 1)
+                for ligand in ligands:
+                    self.assertIn(repr(ligand), cycles.loc[0, "cycle"])
+
+                edges = pd.read_csv(
+                    Path(directory) / "calculated_abfe_cycle_closure_edges.csv",
+                    dtype=str,
+                    keep_default_na=False,
+                )
+                self.assertEqual(
+                    set(zip(edges["ligandA"], edges["ligandB"])),
+                    {
+                        tuple(sorted((first, second))),
+                        tuple(sorted((second, third))),
+                        tuple(sorted((third, first))),
+                    },
+                )
+
+    def test_numeric_looking_ids_report_missing_value_then_disconnected_network(self):
+        """Do not merge ``01`` and ``1`` during coverage or connectivity checks."""
+        rows = [["01", "2", 1.0, 1.0], ["1", "3", 2.0, 1.0]]
+        experimental = [["1", 0.0], ["2", 1.0], ["3", 2.0]]
+        with tempfile.TemporaryDirectory() as directory:
+            completed, output = self.run_cli(
+                Path(directory),
+                "--backend",
+                "numpy",
+                rows=rows,
+                experimental=experimental,
+            )
+
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("missing experimental=['01']", completed.stderr)
+            self.assertFalse(output.exists())
+
+        with tempfile.TemporaryDirectory() as directory:
+            completed, output = self.run_cli(
+                Path(directory),
+                "--backend",
+                "numpy",
+                rows=rows,
+                experimental=[["01", -1.0], *experimental],
+            )
+
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("The RBFE network is disconnected", completed.stderr)
+            self.assertFalse(output.exists())
+
+    def test_cli_rejects_blank_ligand_ids_and_invalid_numeric_fields(self):
+        """Reject blank names and nonnumeric measurements after literal reads."""
+        valid_rows = [["A", "B", 2.0, 0.3], ["B", "C", -3.0, 0.4]]
+        valid_experimental = [["A", -10.0], ["B", -8.0], ["C", -11.0]]
+        cases = [
+            (
+                "blank network identifier",
+                [["", "B", 2.0, 0.3], ["B", "C", -3.0, 0.4]],
+                valid_experimental,
+                "Network ligand names must be non-empty",
+            ),
+            (
+                "blank experimental identifier",
+                valid_rows,
+                [["", -10.0], ["B", -8.0], ["C", -11.0]],
+                "Experimental ligand names must be non-empty",
+            ),
+            (
+                "invalid edge energy",
+                [["A", "B", "invalid", 0.3], ["B", "C", -3.0, 0.4]],
+                valid_experimental,
+                "Energy and uncertainty columns must contain finite numbers",
+            ),
+            (
+                "invalid uncertainty",
+                [["A", "B", 2.0, "invalid"], ["B", "C", -3.0, 0.4]],
+                valid_experimental,
+                "Energy and uncertainty columns must contain finite numbers",
+            ),
+            (
+                "invalid experimental energy",
+                valid_rows,
+                [["A", "invalid"], ["B", -8.0], ["C", -11.0]],
+                "Experimental energies must contain finite numbers",
+            ),
+        ]
+        for name, rows, experimental, message in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                completed, output = self.run_cli(
+                    Path(directory),
+                    "--backend",
+                    "numpy",
+                    rows=rows,
+                    experimental=experimental,
+                )
+
+                self.assertEqual(completed.returncode, 2)
+                self.assertIn(message, completed.stderr)
+                self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":
