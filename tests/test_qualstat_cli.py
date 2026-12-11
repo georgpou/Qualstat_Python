@@ -97,6 +97,38 @@ class QualStatCliTests(unittest.TestCase):
         self.assertIn("Error:", completed.stderr)
         self.assertIn("missing required YAML setting", completed.stderr)
 
+    def test_typos_fail_before_a_report_is_written_and_name_the_key_and_line(self):
+        cases = (
+            ("bootstrap_methd: parametric", "bootstrap_methd", 6),
+            ("significane_multiplier: 1.96", "significane_multiplier", 6),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            (directory / "data.csv").write_text(
+                "ligand,calculated,calculated_uncertainty,experimental,experimental_uncertainty\n"
+                "A,2.0,0.7,1.0,0.4\n",
+                encoding="utf-8",
+            )
+            for index, (bad_setting, key, line) in enumerate(cases):
+                with self.subTest(key=key):
+                    settings = directory / f"settings_{index}.yaml"
+                    settings.write_text(
+                        "input_file: data.csv\n"
+                        "output_file: report.log\n"
+                        "analysis_type: abfe\n"
+                        "bootstrap_rounds: 10\n"
+                        "statistics: {MSD: true}\n"
+                        f"{bad_setting}\n",
+                        encoding="utf-8",
+                    )
+
+                    completed = run_python(["scripts/qualstat.py", str(settings)])
+
+                    self.assertEqual(completed.returncode, 2)
+                    self.assertIn(key, completed.stderr)
+                    self.assertIn(f"line {line}", completed.stderr)
+                    self.assertFalse((directory / "report.log").exists())
+
     def test_parametric_yaml_runs_and_reports_selected_sampling_method(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -112,6 +144,7 @@ class QualStatCliTests(unittest.TestCase):
                 "analysis_type": "abfe",
                 "bootstrap_rounds": 100,
                 "bootstrap_method": "parametric",
+                "significance_multiplier": 1.96,
                 "random_seed": 123,
                 "statistics": {"MSD": True},
             }), encoding="utf-8")
@@ -121,6 +154,8 @@ class QualStatCliTests(unittest.TestCase):
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout, report)
+        self.assertIn("Bootstrap method: parametric", report)
+        self.assertIn("Significance multiplier: 1.96", report)
         self.assertIn("Uncertainty method: independent Gaussian draws per record", report)
         metric_line = next(line for line in report.splitlines() if line.startswith("MSD "))
         self.assertGreater(float(metric_line.split()[2]), 0.0)

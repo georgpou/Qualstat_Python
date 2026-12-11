@@ -24,7 +24,21 @@ from qualstat_metrics import (
 )
 
 
-_CANONICAL_METRICS = {name.lower(): name for name in METRIC_DESCRIPTIONS}
+_CANONICAL_METRICS = {name.casefold(): name for name in METRIC_DESCRIPTIONS}
+_CONFIG_KEYS = frozenset(
+    {
+        "input_file",
+        "output_file",
+        "analysis_type",
+        "energy_unit",
+        "bootstrap_rounds",
+        "bootstrap_method",
+        "random_seed",
+        "significance_multiplier",
+        "statistics",
+        "cycle_analysis",
+    }
+)
 
 ABFE_HEADER = (
     "ligand",
@@ -149,6 +163,41 @@ def _require_mapping(document: object) -> dict:
     return document
 
 
+def _validate_yaml_keys(root: yaml.Node | None) -> None:
+    """Reject unknown or duplicate config and metric keys before YAML construction."""
+    if not isinstance(root, yaml.MappingNode):
+        return
+
+    seen = set()
+    for key_node, value_node in root.value:
+        key = key_node.value if isinstance(key_node, yaml.ScalarNode) else "<non-scalar key>"
+        line = key_node.start_mark.line + 1
+        if key in seen:
+            raise ValueError(f"duplicate YAML setting: {key} at line {line}")
+        seen.add(key)
+        if key not in _CONFIG_KEYS:
+            raise ValueError(f"unknown YAML setting: {key} at line {line}")
+        if key == "statistics":
+            _validate_statistic_yaml_keys(value_node)
+
+
+def _validate_statistic_yaml_keys(node: yaml.Node) -> None:
+    """Reject unknown and repeated statistic names while their YAML lines are available."""
+    if not isinstance(node, yaml.MappingNode):
+        return
+
+    seen = set()
+    for key_node, _ in node.value:
+        key = key_node.value if isinstance(key_node, yaml.ScalarNode) else "<non-scalar key>"
+        line = key_node.start_mark.line + 1
+        normalized = key.casefold()
+        if normalized in seen:
+            raise ValueError(f"duplicate statistic: {key} at line {line}")
+        seen.add(normalized)
+        if normalized not in _CANONICAL_METRICS:
+            raise ValueError(f"unknown statistic: {key} at line {line}")
+
+
 def _required(document: dict, key: str):
     if key not in document:
         raise ValueError(f"missing required YAML setting: {key}")
@@ -158,7 +207,9 @@ def _required(document: dict, key: str):
 def load_config(path: Path) -> Config:
     path = Path(path).expanduser().resolve()
     with path.open(encoding="utf-8") as handle:
-        document = _require_mapping(yaml.safe_load(handle))
+        source = handle.read()
+    _validate_yaml_keys(yaml.compose(source, Loader=yaml.SafeLoader))
+    document = _require_mapping(yaml.safe_load(source))
 
     analysis_type = str(_required(document, "analysis_type")).lower()
     if analysis_type not in {"abfe", "rbfe"}:
@@ -177,7 +228,7 @@ def load_config(path: Path) -> Config:
     selected = []
     seen = set()
     for raw_name, enabled in raw_statistics.items():
-        key = str(raw_name).lower()
+        key = str(raw_name).casefold()
         if key not in _CANONICAL_METRICS:
             raise ValueError(f"unknown statistic: {raw_name}")
         canonical = _CANONICAL_METRICS[key]
@@ -494,6 +545,8 @@ def render_report(
         f"Energy unit: {config.energy_unit}",
         f"Records: {len(data.calculated)}",
         f"Bootstrap rounds: {config.bootstrap_rounds}",
+        f"Bootstrap method: {config.bootstrap_method}",
+        f"Significance multiplier: {config.significance_multiplier}",
         f"Seed: {seed}",
         (
             "Uncertainty method: paired records sampled with replacement"
