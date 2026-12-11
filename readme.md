@@ -186,6 +186,6 @@ python -m tests.require_cinnabar_integration
 python -m unittest discover -s tests -v
 ```
 
-CI runs both environments on pull requests and on pushes to `main` and
-`fix/qualstat-issues`. The Conda job fails if either backend dependency is
-unavailable or the explicit Cinnabar integration test is skipped.
+CI runs both environments on pull requests and on pushes to `main`. The
+Conda job fails if either backend dependency is unavailable or the explicit
+Cinnabar integration test is skipped.
