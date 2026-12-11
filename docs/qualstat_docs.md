@@ -159,11 +159,20 @@ uncertainties. For raw RBFE data, cycle closure uses the original input values
 and uncertainties. `random_seed` reproduces the same draws; set it to `null`
 for a random seed.
 
-## Recommended RBFE statistics
+## Metric recommendations
 
-Accuracy metrics should be the main RBFE summaries. The default template uses
-`MAD`, `RMSD`, `taurx`, and `r22`, matching this project's established
-practice.
+### Direct ABFE comparisons
+
+For independently calculated ABFE values, use `MAD` and `RMSD` to summarize
+error magnitude, `MSD` for signed bias, and `R` and `rho` for linear and rank
+association.
+
+### Raw directed RBFE edges
+
+For RBFE edges, the default template uses `MAD`, `RMSD`, `taurx`, and `r22`,
+matching this project's established practice. All four are invariant to
+reversing any edge, which negates both its calculated and experimental
+values. Use `MAD` and `RMSD` as the main accuracy measures.
 
 | Metric class | Metrics | Orientation behavior |
 |---|---|---|
@@ -171,7 +180,7 @@ practice.
 | Preferred legacy RBFE | `taurx`, `r22` | Invariant |
 | Optional project extension | `rho2` | Invariant |
 | Other invariant summaries | `MQ`, `Q`, `AbsMed`, `taur`, `slope2`, `max` | Invariant |
-| Do not use on raw RBFE edges | `MADtr`, `r2`, `PI`, `MSD`, `Median`, `slope`, `inter`, `multi`, `tau`, `taux`, `regMAD`, `ROCar`, `R`, `rho` | Depends on chosen edge directions |
+| Direction-sensitive on raw edges | `MADtr`, `r2`, `PI`, `MSD`, `Median`, `slope`, `inter`, `multi`, `tau`, `taux`, `regMAD`, `ROCar`, `R`, `rho` | Depends on chosen edge directions |
 
 Hahn et al. show that ordinary correlation values for an RBFE edge set can be
 changed simply by reversing edge definitions and recommend accuracy measures
@@ -193,6 +202,16 @@ doubled dataset—and therefore `rho2`—unchanged. Unlike Spearman correlation 
 absolute magnitudes, `rho2` retains whether the calculated and experimental
 signs agree. Because it is not a standard statistic, publications should state
 this definition explicitly rather than calling it ordinary Spearman `rho`.
+
+### Reconstructed ligand values from an RBFE network
+
+Use Spearman `rho` for ranking and Pearson `R` for linear association. The common shift
+is chosen to match the experimental mean, so `MSD` is zero by construction
+and does not validate the absolute energy offset. `MAD` and `RMSD` describe
+errors after this alignment. Use `network_parametric` when bootstrap errors
+should propagate RBFE edge uncertainties through the network fit and retain
+the resulting correlations between ligand values. See
+[network parametric sampling](#fit-an-rbfe-network-for-abfe-statistics).
 
 ## Metric definitions
 
