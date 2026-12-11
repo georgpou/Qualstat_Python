@@ -124,9 +124,15 @@ CSV rows with replacement, or `bootstrap_method: parametric` to keep every row
 and draw independent calculated and experimental values from normal
 distributions centered on their reported energies, using their respective
 uncertainties as standard deviations. A zero uncertainty leaves that value
-fixed. `Bootstrap SD` is the sample standard deviation of the metric across
+fixed. For network-based ABFE statistics, `network_parametric` fits the
+original RBFE edge network, draws independent edge errors, and applies a fixed
+weighted-fit operator to preserve the fitted ligand covariance. It requires a
+separate `experimental_file` and `energy_unit: kJ/mol`. Its optional
+`DG_exp_uncertainty_kJ_mol` column is matched by literal ligand ID. Each
+experimental value is drawn once per round and used for both alignment and
+scoring. `Bootstrap SD` is the sample standard deviation of the metric across
 valid rounds. See [QualStat documentation](docs/qualstat_docs.md#bootstrap-sampling)
-for the sampling details.
+for the sampling details and input schemas.
 
 `scripts/qualstat.py` handles configuration, input, resampling, and reports.
 `scripts/qualstat_metrics.py` defines each metric in its own small function.

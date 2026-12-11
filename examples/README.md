@@ -10,6 +10,7 @@ Run the examples from the repository root after installing the environment in
 ```bash
 python scripts/qualstat.py examples/qualstat_abfe/settings.yaml
 python scripts/qualstat.py examples/qualstat_rbfe/settings.yaml
+python scripts/qualstat.py examples/rbfe_to_abfe/network_parametric.yaml
 python scripts/rbfe_to_abfe.py \
   examples/rbfe_to_abfe/network.csv \
   examples/rbfe_to_abfe/experimental.csv \
@@ -67,3 +68,8 @@ estimator was used. The calculated energies are mean-aligned to the
 experimental values; they are reconstructed relative-network energies and are
 not independent absolute-binding-free-energy simulations. Cycle closure is a
 diagnostic and does not change or reject the fitted values.
+
+`rbfe_to_abfe/network_parametric.yaml` uses the same original network and
+experimental CSVs to report ABFE statistics with the `network_parametric`
+bootstrap. It uses a fixed seed and leaves the optional experimental
+uncertainties at zero.

@@ -158,6 +158,48 @@ class QualStatConfigTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "bootstrap_method must be"):
                         self.qs.load_config(self.write_config(directory, document))
 
+    def test_network_parametric_requires_abfe_and_experimental_file_in_kj_per_mol(self):
+        """Accept only the ABFE network mode with a required kJ/mol input."""
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            document = self.base_document()
+            document["bootstrap_method"] = "network_parametric"
+            document["experimental_file"] = "experiment.csv"
+            config = self.qs.load_config(self.write_config(directory, document))
+            self.assertEqual(config.experimental_file, directory / "experiment.csv")
+
+            for change, message in (
+                ({"experimental_file": None}, "experimental_file must be a non-empty path"),
+                ({"experimental_file": "experiment.csv", "analysis_type": "rbfe"}, "network_parametric requires analysis_type: abfe"),
+                ({"experimental_file": "experiment.csv", "energy_unit": "kcal/mol"}, "network_parametric requires energy_unit: kJ/mol"),
+                ({"experimental_file": "experiment.csv", "energy_unit": "kJ/mol", "bootstrap_method": "parametric"}, "experimental_file is only valid with bootstrap_method: network_parametric"),
+            ):
+                with self.subTest(change=change):
+                    invalid = dict(document)
+                    invalid.update(change)
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.qs.load_config(self.write_config(directory, invalid, f"invalid_{len(list(directory.iterdir()))}.yaml"))
+
+    def test_network_parametric_requires_experimental_file_and_cannot_overwrite_its_input(self):
+        """Require the second input and protect every input path from output."""
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            document = self.base_document()
+            document["bootstrap_method"] = "network_parametric"
+            with self.assertRaisesRegex(ValueError, "missing required YAML setting: experimental_file"):
+                self.qs.load_config(self.write_config(directory, document))
+
+            document["experimental_file"] = "experiment.csv"
+            (directory / "experiment-alias.csv").symlink_to(directory / "experiment.csv")
+            for output in ("data.csv", "experiment.csv", "settings.yaml"):
+                with self.subTest(output=output):
+                    invalid = dict(document, output_file=output)
+                    with self.assertRaisesRegex(ValueError, "output_file must differ from all input files"):
+                        self.qs.load_config(self.write_config(directory, invalid))
+            alias_config = dict(document, output_file="experiment-alias.csv")
+            with self.assertRaisesRegex(ValueError, "output_file must differ from all input files"):
+                self.qs.load_config(self.write_config(directory, alias_config))
+
     def test_omitted_optional_settings_keep_the_documented_defaults(self):
         document = self.base_document()
         document.pop("significance_multiplier")

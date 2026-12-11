@@ -27,6 +27,8 @@ class QualStatCliTests(unittest.TestCase):
                 for metric in metrics:
                     self.assertIn(metric, completed.stdout)
                 self.assertIn("Mean absolute deviation.", completed.stdout)
+                self.assertIn("network_parametric", completed.stdout)
+                self.assertIn("DG_exp_uncertainty_kJ_mol", completed.stdout)
 
     def test_template_generation_has_documented_defaults_and_all_switches(self):
         with tempfile.TemporaryDirectory() as directory:
