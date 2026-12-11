@@ -195,6 +195,36 @@ class QualStatMetricTests(unittest.TestCase):
         self.assertTrue(math.isnan(self.metric("taur", [1.0, 2.0], [0.0, 0.0])))
         self.assertTrue(math.isnan(self.metric("taurx", [0.1, -0.1], [1.0, -1.0], calculated_uncertainty=[1.0, 1.0])))
 
+    def test_decimal_constant_input_is_undefined_for_pearson(self):
+        cases = (
+            ([-31.9] * 3, [-31.6, -28.6, -25.6]),
+            ([-31.9, -28.9, -25.9], [-31.6] * 3),
+        )
+        for calculated, experimental in cases:
+            self.assertTrue(math.isnan(self.metric("R", calculated, experimental)))
+            self.assertTrue(math.isnan(self.metric("r2", calculated, experimental)))
+
+    def test_slope_checks_exact_predictor_constant_before_centering(self):
+        self.assertTrue(math.isnan(self.metric("slope", [1.0, 2.0, 3.0], [-31.6] * 3)))
+        self.assertAlmostEqual(
+            self.metric("slope", [-31.9] * 3, [-31.6, -28.6, -25.6]),
+            0.0,
+            places=14,
+        )
+
+        tiny_values = (1.0, math.nextafter(1.0, math.inf), math.nextafter(math.nextafter(1.0, math.inf), math.inf))
+        tiny_doubled = tuple(2.0 * value for value in tiny_values)
+        self.assertEqual(self.metric("R", tiny_values, tiny_doubled), 1.0)
+        self.assertEqual(self.metric("slope", tiny_doubled, tiny_values), 2.0)
+
+    def test_slope_derived_metrics_propagate_constant_predictors(self):
+        self.assertTrue(math.isnan(self.metric("multi", [1.0, 2.0, 3.0], [-31.6] * 3)))
+        self.assertTrue(
+            math.isnan(
+                self.metric("regMAD", [-31.9] * 3, [-31.6, -28.6, -25.6])
+            )
+        )
+
     def test_origin_symmetric_metrics_have_independent_values(self):
         calculated = [1.0, 2.0, 4.0]
         experimental = [2.0, 3.0, 5.0]

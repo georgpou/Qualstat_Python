@@ -68,12 +68,20 @@ def _mean(values: Sequence[float]) -> float:
     return math.fsum(values) / len(values)
 
 
+def _is_constant(values: Sequence[float]) -> bool:
+    """Return whether every input is exactly equal to the first value."""
+    return len(values) > 0 and all(value == values[0] for value in values)
+
+
 def _lower_median(values: Sequence[float]) -> float:
     ordered = sorted(values)
     return ordered[(len(ordered) - 1) // 2]
 
 
 def _pearson(x: Sequence[float], y: Sequence[float]) -> float:
+    # Check before centering; rounding repeated decimals can leave residuals.
+    if _is_constant(x) or _is_constant(y):
+        return math.nan
     mean_x = _mean(x)
     mean_y = _mean(y)
     sum_xx = math.fsum((value - mean_x) ** 2 for value in x)
@@ -83,6 +91,9 @@ def _pearson(x: Sequence[float], y: Sequence[float]) -> float:
 
 
 def _slope(calculated: Sequence[float], experimental: Sequence[float]) -> float:
+    # The regression predictor also needs checking before mean subtraction.
+    if _is_constant(experimental):
+        return math.nan
     mean_calculated = _mean(calculated)
     mean_experimental = _mean(experimental)
     covariance = math.fsum(

@@ -67,6 +67,26 @@ class QualStatBootstrapTests(unittest.TestCase):
         self.assertEqual(result.valid_bootstraps, 10)
         self.assertEqual(result.bootstrap_sd, 0.0)
 
+    def test_decimal_replacement_sample_counts_only_defined_correlations_and_regressions(self):
+        data = self.qs.Dataset(
+            ligand_a=("A", "B", "C"),
+            ligand_b=None,
+            calculated=(-31.9, -28.9, -25.9),
+            calculated_uncertainty=(0.0, 0.0, 0.0),
+            experimental=(-31.6, -28.6, -25.6),
+            experimental_uncertainty=(0.0, 0.0, 0.0),
+        )
+        names = ("R", "r2", "slope", "inter", "MAD", "RMSD")
+
+        results = self.qs.run_statistics(data, names, 1000, 2026, 1.645)
+        by_name = {result.name: result for result in results}
+
+        for name in ("R", "r2", "slope", "inter"):
+            self.assertEqual(by_name[name].valid_bootstraps, 878, name)
+            self.assertAlmostEqual(by_name[name].bootstrap_sd, 0.0, places=14, msg=name)
+        for name in ("MAD", "RMSD"):
+            self.assertEqual(by_name[name].valid_bootstraps, 1000, name)
+
     def test_resampled_rows_keep_names_values_and_uncertainties_together(self):
         data = self.qs.Dataset(
             ligand_a=("A", "B", "C"),
@@ -111,6 +131,30 @@ class QualStatBootstrapTests(unittest.TestCase):
         self.assertAlmostEqual(result.estimate, 0.1333333333333334)
         self.assertEqual(result.valid_bootstraps, 100)
         self.assertEqual(result.bootstrap_sd, 0.0)
+
+    def test_parametric_draws_keep_a_zero_uncertainty_decimal_column_constant(self):
+        data = self.qs.Dataset(
+            ligand_a=("A", "B", "C"),
+            ligand_b=None,
+            calculated=(-31.9, -31.9, -31.9),
+            calculated_uncertainty=(0.0, 0.0, 0.0),
+            experimental=(-31.6, -28.6, -25.6),
+            experimental_uncertainty=(0.0, 0.0, 0.0),
+        )
+
+        results = self.qs.run_statistics(
+            data, ("R", "slope", "multi", "regMAD"), 100, 2026, 1.645,
+            method="parametric",
+        )
+        by_name = {result.name: result for result in results}
+
+        self.assertTrue(math.isnan(by_name["R"].estimate))
+        self.assertEqual(by_name["R"].valid_bootstraps, 0)
+        for name in ("slope", "multi"):
+            self.assertEqual(by_name[name].valid_bootstraps, 100, name)
+            self.assertEqual(by_name[name].bootstrap_sd, 0.0, name)
+        self.assertTrue(math.isnan(by_name["regMAD"].estimate))
+        self.assertEqual(by_name["regMAD"].valid_bootstraps, 0)
 
     def test_parametric_spread_uses_both_uncertainties_and_seed(self):
         data = self.qs.Dataset(
