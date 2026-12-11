@@ -32,7 +32,10 @@ imports are available; otherwise it uses the included NumPy
 weighted-least-squares implementation. Use `--backend cinnabar` or `--backend
 numpy` to require one implementation. An explicitly requested backend never
 silently falls back, and an installed-but-broken Cinnabar stack raises an
-error. The terminal summary identifies the estimator used. Both implement the
+error. Before accepting Cinnabar output, QualStat checks it against the stable
+NumPy fit for mean-centered energies and propagated uncertainties. A mismatch
+stops the analysis. `auto` falls back only when Cinnabar is unavailable.
+The terminal summary identifies the estimator used. Both implement the
 Gaussian maximum-likelihood model documented by
 [Cinnabar](https://cinnabar.openfree.energy/en/stable/concepts/estimators.html).
 
@@ -132,12 +135,23 @@ Writing all edge equations as `d = A G + error`, the fit minimizes
 sum_i ((d_i - (A G)_i) / sigma_i)^2
 ```
 
-Thus smaller-uncertainty edges receive more weight. The information matrix is
-`A.T W A`, with `W_ii = 1 / sigma_i^2`. Because adding a constant to every
-ligand energy changes no relative difference, this matrix has one null mode.
-The NumPy estimator uses its Moore-Penrose inverse, which selects the zero-mean
-solution and supplies the fitted covariance. This reproduces Cinnabar's
-zero-centred MLE values and uncertainties for the tested networks.
+Thus smaller-uncertainty edges receive more weight. Adding a constant to every
+ligand energy changes no relative difference, so one ligand is temporarily
+anchored at zero. The NumPy estimator scales the edge equations by
+`min(sigma) / sigma`, solves the reduced system directly with SVD, then
+subtracts the mean to set the gauge. It rejects numerically rank-deficient fits
+and fits whose weighted reduced incidence matrix has condition number above
+`1e9`. This avoids losing weak edges through a pseudoinverse of the normal
+matrix.
+
+The same fit builds a linear map from edge differences to zero-mean ligand
+energies. Each output standard deviation is the norm of that ligand's row in
+the map after scaling each column by its edge uncertainty. This propagates the
+independent edge uncertainties without constructing an edge-by-edge
+covariance matrix. Cinnabar values are accepted only when mean-centered
+energies agree with NumPy within `1e-8` relative / `1e-7` kJ/mol absolute
+tolerance and uncertainties agree within `1e-7` relative tolerance (zero
+absolute tolerance).
 
 The script then applies
 

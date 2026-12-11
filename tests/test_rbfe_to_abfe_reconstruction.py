@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import unittest
 
+import numpy as np
 import pandas as pd
 
 from tests.support import load_script_module
@@ -147,6 +148,113 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
             scaled["DG_calc_uncertainty_kJ_mol"],
         ):
             self.assertAlmostEqual(second, 2.0 * first, places=12)
+
+    def test_three_ligand_chain_matches_analytic_fit_across_uncertainty_ratios(self):
+        # A-B-C is a tree, so its edge differences determine all energies
+        # exactly, independent of weights. The formulas below independently
+        # propagate both independent edge uncertainties through the zero-mean
+        # gauge.
+        experimental = pd.DataFrame(
+            [["A", 0.0], ["B", 1.0], ["C", 3.0]],
+            columns=["ligand", "DG_exp_kJ_mol"],
+        )
+        backends = ["numpy", "auto"]
+        if HAS_CINNABAR:
+            backends.append("cinnabar")
+
+        for sigma_bc in (1.0e-4, 1.0e-2, 1.0, 1.0e2, 1.0e4, 1.0e6, 1.0e8):
+            network = pd.DataFrame(
+                [["A", "B", 1.0, 1.0], ["B", "C", 2.0, sigma_bc]],
+                columns=[
+                    "ligand_A",
+                    "ligand_B",
+                    "DDG_kJ_mol",
+                    "DDG_uncertainty_kJ_mol",
+                ],
+            )
+            expected_sd = {
+                "A": math.hypot(2.0 / 3.0, sigma_bc / 3.0),
+                "B": math.hypot(1.0 / 3.0, sigma_bc / 3.0),
+                "C": math.hypot(1.0 / 3.0, 2.0 * sigma_bc / 3.0),
+            }
+            for backend in backends:
+                with self.subTest(sigma_bc=sigma_bc, backend=backend):
+                    try:
+                        result = self.rbfe.analyze(
+                            network, experimental, backend=backend
+                        )
+                    except ValueError as exc:
+                        # Cinnabar may lose precision at extreme ratios. It is
+                        # acceptable to reject that result, but NumPy's direct
+                        # solve and auto's NumPy fallback must resolve it.
+                        if backend == "numpy" or not HAS_CINNABAR:
+                            raise
+                        self.assertIn("Cinnabar fit is numerically unresolved", str(exc))
+                        self.assertGreaterEqual(sigma_bc, 1.0e6)
+                        continue
+
+                    values = result.set_index("ligand")
+                    for ligand, expected_energy in (("A", 0.0), ("B", 1.0), ("C", 3.0)):
+                        self.assertAlmostEqual(
+                            values.loc[ligand, "DG_calc_kJ_mol"],
+                            expected_energy,
+                            delta=1.0e-7,
+                        )
+                    self.assertAlmostEqual(
+                        values.loc["B", "DG_calc_kJ_mol"]
+                        - values.loc["A", "DG_calc_kJ_mol"],
+                        1.0,
+                        delta=1.0e-7,
+                    )
+                    self.assertAlmostEqual(
+                        values.loc["C", "DG_calc_kJ_mol"]
+                        - values.loc["B", "DG_calc_kJ_mol"],
+                        2.0,
+                        delta=1.0e-7,
+                    )
+                    for ligand in ("A", "B", "C"):
+                        self.assertTrue(
+                            math.isclose(
+                                values.loc[ligand, "DG_calc_uncertainty_kJ_mol"],
+                                expected_sd[ligand],
+                                rel_tol=1.0e-7,
+                                abs_tol=1.0e-7,
+                            )
+                        )
+
+    def test_energy_operator_maps_edge_values_to_zero_mean_energies(self):
+        network = pd.DataFrame(
+            [["A", "B", 1.0, 1.0e-8], ["B", "C", 2.0, 1.0]],
+            columns=[
+                "ligand_A",
+                "ligand_B",
+                "DDG_kJ_mol",
+                "DDG_uncertainty_kJ_mol",
+            ],
+        )
+        ligands, operator = self.rbfe._energy_operator(network)
+
+        self.assertEqual(ligands, ["A", "B", "C"])
+        np.testing.assert_allclose(
+            operator,
+            [[-2.0 / 3.0, -1.0 / 3.0],
+             [1.0 / 3.0, -1.0 / 3.0],
+             [1.0 / 3.0, 2.0 / 3.0]],
+            rtol=1.0e-12,
+            atol=1.0e-12,
+        )
+        np.testing.assert_allclose(operator.sum(axis=0), [0.0, 0.0], atol=1.0e-12)
+
+    def test_cinnabar_check_allows_gauge_shift_and_rejects_bad_uncertainty(self):
+        stable_fit = self.rbfe._fit_network_numpy(self.network())
+        candidate = stable_fit.copy()
+        candidate["DG_calc_kJ_mol"] += 12.5
+
+        # A common offset is an arbitrary gauge; uncertainty changes are not.
+        self.rbfe._check_cinnabar_fit(candidate, stable_fit)
+        candidate.loc[0, "DG_calc_uncertainty_kJ_mol"] *= 1.01
+        with self.assertRaisesRegex(ValueError, "edge-propagated uncertainties"):
+            self.rbfe._check_cinnabar_fit(candidate, stable_fit)
 
 
 if __name__ == "__main__":

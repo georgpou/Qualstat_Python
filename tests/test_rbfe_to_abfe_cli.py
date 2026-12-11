@@ -148,6 +148,47 @@ class RbfeToAbfeCliTests(unittest.TestCase):
             self.assertFalse((directory / "calculated_abfe_cycle_closure.csv").exists())
             self.assertFalse((directory / "calculated_abfe_cycle_closure_edges.csv").exists())
 
+    def test_unresolved_weighted_fit_preserves_all_existing_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            rows = [
+                ["A", "B", 1.0, 1.0e-250],
+                ["B", "C", 2.0, 1.0e250],
+            ]
+            network, experiment = self.write_inputs(
+                directory,
+                rows=rows,
+                experimental=[["A", 0.0], ["B", 1.0], ["C", 3.0]],
+            )
+            output = directory / "calculated_abfe.csv"
+            cycle_output = directory / "calculated_abfe_cycle_closure.csv"
+            edge_output = directory / "calculated_abfe_cycle_closure_edges.csv"
+            sentinels = {
+                output: "MAIN SENTINEL\n",
+                cycle_output: "CYCLE SENTINEL\n",
+                edge_output: "EDGE SENTINEL\n",
+            }
+            for path, content in sentinels.items():
+                path.write_text(content, encoding="utf-8")
+
+            completed = run_python(
+                [
+                    str(REPO_ROOT / "scripts" / "rbfe_to_abfe.py"),
+                    str(network),
+                    str(experiment),
+                    "-o",
+                    str(output),
+                    "--cycle-closure",
+                    "3",
+                ],
+                cwd=directory,
+            )
+
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("numerically unresolved", completed.stderr)
+            for path, content in sentinels.items():
+                self.assertEqual(path.read_text(encoding="utf-8"), content)
+
     def test_tree_cli_succeeds_and_reports_no_cycles(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
