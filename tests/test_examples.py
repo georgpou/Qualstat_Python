@@ -14,18 +14,46 @@ from tests.support import REPO_ROOT, normalize_input_line, run_python
 
 
 class QualStatExampleTests(unittest.TestCase):
+    def run_settings_and_read_log(self, settings: Path, log: Path):
+        """Run QualStat on ``settings`` and return (process, reference, new log).
+
+        The copied reference log is read and then deleted before the run, so the
+        test fails if QualStat does not write a new report to that path. Without
+        this, a run that wrote nowhere would compare the reference to itself.
+        """
+        expected = log.read_text(encoding="utf-8")
+        log.unlink()
+        completed = run_python(
+            [str(REPO_ROOT / "scripts" / "qualstat.py"), str(settings)],
+            cwd=REPO_ROOT,
+        )
+        self.assertTrue(log.exists(), f"QualStat did not write {log.name}: {completed.stderr}")
+        return completed, expected, log.read_text(encoding="utf-8")
+
+    def assert_input_path(self, report: str, label: str, expected_path: Path):
+        """Require exactly one ``label:`` line naming ``expected_path``.
+
+        This runs before the path is replaced by a placeholder, so a report that
+        read the wrong file cannot pass the comparison.
+        """
+        prefix = f"{label}: "
+        lines = [line for line in report.splitlines() if line.startswith(prefix)]
+        self.assertEqual(len(lines), 1, f"expected one {label!r} line")
+        self.assertEqual(
+            Path(lines[0][len(prefix):]).resolve(), expected_path.resolve()
+        )
+
     def run_copied_example(self, name: str, expected_placeholder: str):
+        """Run a copied example and return (process, reference, normalized log)."""
         source = REPO_ROOT / "examples" / name
         with tempfile.TemporaryDirectory() as directory:
             copied = Path(directory) / name
             shutil.copytree(source, copied)
-            expected = (copied / "expected.log").read_text(encoding="utf-8")
-            completed = run_python(
-                [str(REPO_ROOT / "scripts" / "qualstat.py"), str(copied / "settings.yaml")],
-                cwd=REPO_ROOT,
+            completed, expected, actual = self.run_settings_and_read_log(
+                copied / "settings.yaml", copied / "expected.log"
             )
-            actual = (copied / "expected.log").read_text(encoding="utf-8")
-            return completed, expected, actual
+            self.assert_input_path(actual, "Input", copied / "data.csv")
+            return completed, expected, normalize_input_line(actual, expected_placeholder)
 
     def test_abfe_example_runs_and_matches_reference_log(self):
         completed, expected, actual = self.run_copied_example(
@@ -35,10 +63,7 @@ class QualStatExampleTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("Analysis: ABFE", actual)
         self.assertIn("Metric", actual)
-        self.assertEqual(
-            normalize_input_line(actual, "<ABSOLUTE_PATH_TO_ABFE_DATA>"),
-            expected,
-        )
+        self.assertEqual(actual, expected)
 
     def test_rbfe_example_runs_and_matches_reference_log(self):
         completed, expected, actual = self.run_copied_example(
@@ -49,10 +74,7 @@ class QualStatExampleTests(unittest.TestCase):
         self.assertIn("Analysis: RBFE", actual)
         self.assertIn("RBFE cycle analysis", actual)
         self.assertIn("Cycle #1", actual)
-        self.assertEqual(
-            normalize_input_line(actual, "<ABSOLUTE_PATH_TO_RBFE_DATA>"),
-            expected,
-        )
+        self.assertEqual(actual, expected)
 
     def test_network_parametric_example_runs_and_matches_reference_log(self):
         """The network example matches its reference log apart from paths and float noise.
@@ -65,13 +87,14 @@ class QualStatExampleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             copied = Path(directory) / "rbfe_to_abfe"
             shutil.copytree(source, copied)
-            log = copied / "network_parametric_expected.log"
-            expected = log.read_text(encoding="utf-8")
-            completed = run_python(
-                [str(REPO_ROOT / "scripts" / "qualstat.py"), str(copied / "network_parametric.yaml")],
-                cwd=REPO_ROOT,
+            completed, expected, actual = self.run_settings_and_read_log(
+                copied / "network_parametric.yaml",
+                copied / "network_parametric_expected.log",
             )
-            actual = log.read_text(encoding="utf-8")
+            self.assert_input_path(actual, "Input", copied / "network.csv")
+            self.assert_input_path(
+                actual, "Experimental input", copied / "experimental.csv"
+            )
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         # Any warning (such as a pandas deprecation) would appear on stderr.
@@ -89,19 +112,23 @@ class QualStatExampleTests(unittest.TestCase):
         header_end = expected_lines.index("-" * 54) + 1
         self.assertEqual(actual_lines[:header_end], expected_lines[:header_end])
 
-        # Each metric row is "name estimate sd valid_rounds".
+        # Each metric row is exactly "name estimate sd valid_rounds". Unpacking
+        # four fields fails loudly if a column, such as the SD, goes missing.
         self.assertEqual(
             [line.split()[0] for line in expected_lines[header_end:]], ["MAD", "RMSD", "MSD"]
         )
         for expected_row, actual_row in zip(
-            expected_lines[header_end:], actual_lines[header_end:]
+            expected_lines[header_end:], actual_lines[header_end:], strict=True
         ):
-            name, *expected_values, expected_rounds = expected_row.split()
-            actual_name, *actual_values, actual_rounds = actual_row.split()
+            name, expected_estimate, expected_sd, expected_rounds = expected_row.split()
+            actual_name, actual_estimate, actual_sd, actual_rounds = actual_row.split()
             with self.subTest(metric=name):
                 self.assertEqual(actual_name, name)
                 self.assertEqual(actual_rounds, expected_rounds)
-                for want, got in zip(expected_values, actual_values):
+                for want, got in (
+                    (expected_estimate, actual_estimate),
+                    (expected_sd, actual_sd),
+                ):
                     self.assertTrue(
                         math.isclose(float(got), float(want), rel_tol=1e-9, abs_tol=1e-12),
                         f"{name}: {got} != {want}",
