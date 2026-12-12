@@ -18,6 +18,11 @@ python scripts/rbfe_to_abfe.py \
   --cycle-closure 4
 ```
 
+`rbfe_to_abfe/run.log` is the terminal output of the last command above with
+the NumPy estimator (for example in the pip environment, or with
+`--backend numpy`). With Cinnabar installed, `auto` uses Cinnabar and the
+`Estimator:` line changes; the three CSV files are the same.
+
 Each QualStat settings file uses paths relative to its own directory. The
 committed `expected.log` files and `rbfe_to_abfe/network_parametric_expected.log`
 are reference reports generated with the fixed seed in the corresponding YAML
@@ -49,9 +54,11 @@ project's preferred orientation-independent set: MAD, RMSD, taurx, and r22.
 
 QualStat expects calculated and experimental values in the same energy unit.
 The RBFE convention is the directed difference from `ligand_a` to
-`ligand_b`; reversed duplicate pairs are not allowed. Zero uncertainty is
-valid for QualStat and is useful for deterministic tests, although the examples
-use non-zero uncertainties.
+`ligand_b`; reversed duplicate pairs are not allowed. Zero uncertainty is valid
+in direct ABFE and RBFE QualStat inputs and in the optional experimental
+uncertainties of network input, and is useful for deterministic tests. RBFE
+network edge uncertainties used for reconstruction must be positive, because
+they set the fit weights.
 
 ## RBFE-to-ABFE reconstruction
 
@@ -63,9 +70,10 @@ DDG(A -> B) = G(B) - G(A)
 ```
 
 The three output CSV files contain network-reconstructed values, their network
-uncertainties, and cycle diagnostics from Cinnabar or the numerically
-equivalent NumPy fallback. The terminal output states which
-estimator was used. The calculated energies are mean-aligned to the
+uncertainties, and cycle diagnostics. The fitted values come from Cinnabar or
+the numerically equivalent NumPy fit, and the terminal output states which
+estimator was used. The cycle diagnostics always come from this project's own
+code. The calculated energies are mean-aligned to the
 experimental values; they are reconstructed relative-network energies and are
 not independent absolute-binding-free-energy simulations. Cycle closure is a
 diagnostic and does not change or reject the fitted values.

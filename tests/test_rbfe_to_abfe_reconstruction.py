@@ -373,6 +373,7 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
         This lets the fallback run in the pip job, which has no Cinnabar.
         """
         def fit(network):
+            """Return the stable fit, shifted and optionally perturbed."""
             calculated = self.rbfe._fit_network_numpy(network)
             calculated["DG_calc_kJ_mol"] += gauge_offset
             calculated.loc[0, "DG_calc_kJ_mol"] += energy_error
@@ -427,6 +428,7 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
     def test_incomplete_cinnabar_output_is_fatal_even_for_auto(self):
         """Missing ligands in Cinnabar output are a structural error, not a mismatch."""
         def fit(network):
+            """Return the stable fit without its first ligand."""
             return self.rbfe._fit_network_numpy(network).iloc[1:]
 
         with mock.patch.object(self.rbfe, "_fit_network_cinnabar", fit):

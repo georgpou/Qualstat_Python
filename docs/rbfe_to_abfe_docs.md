@@ -36,18 +36,38 @@ roundoff check described under "Statistical model" stops the analysis whichever
 backend you choose. Cinnabar output is then compared with
 the NumPy fit (mean-centered energies and propagated uncertainties, tolerances
 under "Statistical model"). Cinnabar 0.6.1 solves through the normal
-matrix, so it loses precision when edge uncertainties differ by about `1e5` or
-more, while the NumPy fit still resolves those networks.
+matrix, so it loses precision when edge uncertainties differ by large factors,
+while the NumPy fit still resolves those networks. On the three-ligand chain in
+the tests, discrepancies above the tolerance appeared at uncertainty ratios
+around `1e5`. The exact point depends on the network topology, the edge order
+and the linear algebra library.
 
-The default `--backend auto` uses Cinnabar when its `FEMap` and `openff.units`
-imports work and its result agrees with the NumPy fit. If Cinnabar is not
-installed, `auto` uses the NumPy fit. If Cinnabar disagrees, `auto` prints a
-`Warning:` line on stderr that gives the size of the mismatch and uses the NumPy
-fit. `--backend numpy` always uses the NumPy fit. `--backend cinnabar` never
-falls back: a mismatch stops the analysis with an error that suggests `auto`
-or `numpy`. Cinnabar output with duplicate or missing ligands, or an
-installed-but-broken Cinnabar stack, stops the analysis for every backend. The
-terminal summary names the estimator used.
+The default `--backend auto` uses Cinnabar when the top-level `cinnabar` and
+`openff` packages are installed and its result agrees with the NumPy fit. If
+either package is missing, `auto` uses the NumPy fit without a warning. If both
+are present but importing `cinnabar.femap` or `openff.units` fails, the
+installation is broken and the analysis stops. If Cinnabar's numbers disagree,
+`auto` prints one `Warning:` line on stderr and uses the NumPy fit. The line
+gives the size of the mismatch, or names the affected quantity when Cinnabar
+returned a non-finite value. `--backend numpy` always uses the NumPy fit and
+never calls Cinnabar. `--backend cinnabar` never falls back: a mismatch stops
+the analysis with an error that suggests `auto` or `numpy`.
+
+In the two modes that call Cinnabar (`auto` and `cinnabar`), the analysis also
+stops when Cinnabar returns duplicate, missing or extra ligands, or when
+Cinnabar raises an error instead of returning a fit. For example, with every
+edge uncertainty near `1e-160` kJ/mol, Cinnabar's inverse variances overflow
+and it raises `LinAlgError`, while the NumPy fit still succeeds. `auto` falls
+back only when Cinnabar returns a fit whose numbers disagree; use
+`--backend numpy` for such inputs. The terminal summary names the estimator
+used.
+
+The `Warning:` line for the fallback is printed even under `python -W ignore`,
+because it says which estimator produced the output. Other warnings follow
+Python's warning filters. Warnings raised before an error are printed ahead of
+the error message. From Python, `analyze` emits the fallback as a
+`CinnabarMismatchWarning`, and its mismatch error suggests `backend='auto'` or
+`backend='numpy'`.
 
 ## Input files
 

@@ -571,10 +571,13 @@ def analyze(
     """Fit network energies and align their mean to the experimental mean.
 
     ``backend`` is ``auto``, ``numpy`` or ``cinnabar``. ``auto`` uses Cinnabar
-    when it is installed and agrees with the stable NumPy fit; otherwise it
-    uses the NumPy fit and, on a numeric mismatch, emits a
-    ``CinnabarMismatchWarning``. ``cinnabar`` raises on a mismatch instead.
-    The estimator used is stored in ``result.attrs["estimator"]``.
+    when it is installed and agrees with the stable NumPy fit. Without
+    Cinnabar it uses the NumPy fit silently; on a numeric mismatch it uses
+    the NumPy fit and emits a ``CinnabarMismatchWarning``. ``cinnabar`` raises
+    on a mismatch instead. ``numpy`` never calls Cinnabar. In ``auto`` and
+    ``cinnabar``, structural problems in Cinnabar's output and errors raised
+    by Cinnabar itself are fatal. The estimator used is stored in
+    ``result.attrs["estimator"]``.
     """
     _validate_inputs(network, experimental)
     _check_connected(network)
