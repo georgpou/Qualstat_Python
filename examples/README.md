@@ -19,12 +19,13 @@ python scripts/rbfe_to_abfe.py \
 ```
 
 Each QualStat settings file uses paths relative to its own directory. The
-committed `expected.log` files are reference reports generated with the fixed
-seed in the corresponding YAML file. Only the machine-specific `Input:` path
-is replaced by a placeholder in those committed logs; the numerical report is
-otherwise unchanged. Running the commands in the checkout writes the report to
-`expected.log`, so copy the example directory first if you want to preserve the
-reference file exactly.
+committed `expected.log` files and `rbfe_to_abfe/network_parametric_expected.log`
+are reference reports generated with the fixed seed in the corresponding YAML
+file. In those logs the machine-specific path lines are replaced by
+placeholders: `Input:` in every report, and also `Experimental input:` in the
+network report. The rest of each report is unchanged. Running the commands in
+the checkout overwrites these reference logs, so copy the example directory
+first if you want to keep them.
 
 Every uncertainty in these examples is the one-sigma uncertainty of the value
 reported on the same row. If your row is the mean of `n` independent repeats
@@ -71,5 +72,8 @@ diagnostic and does not change or reject the fitted values.
 
 `rbfe_to_abfe/network_parametric.yaml` uses the same original network and
 experimental CSVs to report ABFE statistics with the `network_parametric`
-bootstrap. It uses a fixed seed and leaves the optional experimental
-uncertainties at zero.
+bootstrap. It uses a fixed seed, leaves the optional experimental
+uncertainties at zero, and writes its report to `network_parametric_expected.log`.
+The MSD bootstrap SD in that report (about 1e-16) is floating-point noise: the
+mean alignment makes MSD zero in every round, and the last digits can differ
+between CPUs.

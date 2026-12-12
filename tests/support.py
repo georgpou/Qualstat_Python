@@ -62,13 +62,20 @@ def run_python(
     )
 
 
-def normalize_input_line(report: str, replacement: str = "<ABSOLUTE_PATH>") -> str:
-    """Replace only the path value on each report line beginning with ``Input:``."""
+def normalize_input_line(
+    report: str, replacement: str = "<ABSOLUTE_PATH>", label: str = "Input"
+) -> str:
+    """Replace only the path value on each report line beginning with ``label:``.
+
+    The default label is ``Input``. Network reports also print an
+    ``Experimental input:`` line, so callers can pass that label to replace it too.
+    """
+    prefix = f"{label}:"
     normalized = []
     for line in report.splitlines(keepends=True):
         body = line.rstrip("\r\n")
         ending = line[len(body) :]
         normalized.append(
-            f"Input: {replacement}{ending}" if body.startswith("Input:") else line
+            f"{prefix} {replacement}{ending}" if body.startswith(prefix) else line
         )
     return "".join(normalized)

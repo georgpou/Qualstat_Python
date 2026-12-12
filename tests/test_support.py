@@ -1,3 +1,5 @@
+"""Tests for the shared helpers in ``tests/support.py``."""
+
 from __future__ import annotations
 
 import csv
@@ -48,6 +50,23 @@ class SupportTests(unittest.TestCase):
         self.assertEqual(
             normalized,
             "Header\nInput: <ABSOLUTE_PATH>\nMetric: 1\n",
+        )
+
+    def test_normalize_input_line_can_target_another_path_label(self):
+        """A custom label replaces only that line, leaving ``Input:`` untouched."""
+        report = (
+            "Input: /machine/network.csv\n"
+            "Experimental input: /machine/experimental.csv\n"
+        )
+
+        normalized = normalize_input_line(
+            report, "<ABSOLUTE_PATH_TO_EXPERIMENTAL_DATA>", label="Experimental input"
+        )
+
+        self.assertEqual(
+            normalized,
+            "Input: /machine/network.csv\n"
+            "Experimental input: <ABSOLUTE_PATH_TO_EXPERIMENTAL_DATA>\n",
         )
 
 

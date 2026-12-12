@@ -435,7 +435,9 @@ def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
         network["DDG_uncertainty_kJ_mol"], errors="coerce"
     ).to_numpy(dtype=float)
 
-    by_ligand = experimental.set_index("ligand", verify_integrity=True).loc[ligands]
+    # No uniqueness check here: rbfe_to_abfe._validate_inputs (called above, and
+    # it must stay first) already rejects duplicate experimental ligands.
+    by_ligand = experimental.set_index("ligand").loc[ligands]
     experimental_values = pd.to_numeric(
         by_ligand["DG_exp_kJ_mol"], errors="coerce"
     ).to_numpy(dtype=float)

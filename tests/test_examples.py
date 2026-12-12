@@ -1,5 +1,8 @@
+"""End-to-end checks that the committed examples and docs still match the scripts."""
+
 from __future__ import annotations
 
+import math
 import shutil
 import tempfile
 import unittest
@@ -50,6 +53,59 @@ class QualStatExampleTests(unittest.TestCase):
             normalize_input_line(actual, "<ABSOLUTE_PATH_TO_RBFE_DATA>"),
             expected,
         )
+
+    def test_network_parametric_example_runs_and_matches_reference_log(self):
+        """The network example matches its reference log apart from paths and float noise.
+
+        Text lines must match exactly. Metric values are compared with a tight
+        tolerance: the MSD bootstrap SD is floating-point noise around zero, and
+        BLAS rounding can change the last printed digit on another CPU.
+        """
+        source = REPO_ROOT / "examples" / "rbfe_to_abfe"
+        with tempfile.TemporaryDirectory() as directory:
+            copied = Path(directory) / "rbfe_to_abfe"
+            shutil.copytree(source, copied)
+            log = copied / "network_parametric_expected.log"
+            expected = log.read_text(encoding="utf-8")
+            completed = run_python(
+                [str(REPO_ROOT / "scripts" / "qualstat.py"), str(copied / "network_parametric.yaml")],
+                cwd=REPO_ROOT,
+            )
+            actual = log.read_text(encoding="utf-8")
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        # Any warning (such as a pandas deprecation) would appear on stderr.
+        self.assertEqual(completed.stderr, "")
+        # Replace the two machine-specific path lines with the committed placeholders.
+        actual = normalize_input_line(actual, "<ABSOLUTE_PATH_TO_NETWORK_DATA>")
+        actual = normalize_input_line(
+            actual, "<ABSOLUTE_PATH_TO_EXPERIMENTAL_DATA>", label="Experimental input"
+        )
+        expected_lines = expected.splitlines()
+        actual_lines = actual.splitlines()
+        self.assertEqual(len(actual_lines), len(expected_lines))
+
+        # Everything up to and including the table's dashed rule is compared as text.
+        header_end = expected_lines.index("-" * 54) + 1
+        self.assertEqual(actual_lines[:header_end], expected_lines[:header_end])
+
+        # Each metric row is "name estimate sd valid_rounds".
+        self.assertEqual(
+            [line.split()[0] for line in expected_lines[header_end:]], ["MAD", "RMSD", "MSD"]
+        )
+        for expected_row, actual_row in zip(
+            expected_lines[header_end:], actual_lines[header_end:]
+        ):
+            name, *expected_values, expected_rounds = expected_row.split()
+            actual_name, *actual_values, actual_rounds = actual_row.split()
+            with self.subTest(metric=name):
+                self.assertEqual(actual_name, name)
+                self.assertEqual(actual_rounds, expected_rounds)
+                for want, got in zip(expected_values, actual_values):
+                    self.assertTrue(
+                        math.isclose(float(got), float(want), rel_tol=1e-9, abs_tol=1e-12),
+                        f"{name}: {got} != {want}",
+                    )
 
     def test_example_readme_documents_both_qualstat_commands(self):
         readme = (REPO_ROOT / "examples" / "README.md").read_text(encoding="utf-8")

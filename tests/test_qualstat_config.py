@@ -1,3 +1,5 @@
+"""Tests for loading and validating QualStat YAML settings."""
+
 from __future__ import annotations
 
 import math
@@ -248,6 +250,19 @@ class QualStatConfigTests(unittest.TestCase):
                     )
                     with self.assertRaisesRegex(ValueError, message):
                         self.qs.load_config(path)
+
+    def test_yaml_merge_key_is_rejected_as_an_unknown_setting(self):
+        """A merge key (``<<: *anchor``) is not a setting, so loading must fail."""
+        text = (
+            "input_file: data.csv\noutput_file: report.log\nanalysis_type: abfe\n"
+            "bootstrap_rounds: 10\n"
+            "statistics: &stats {MAD: true}\n"
+            "<<: {statistics: *stats}\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_config_text(Path(directory), text)
+            with self.assertRaisesRegex(ValueError, "unknown YAML setting: << at line 6"):
+                self.qs.load_config(path)
 
     def test_statistics_duplicate_yaml_keys_are_rejected_before_construction(self):
         text = (

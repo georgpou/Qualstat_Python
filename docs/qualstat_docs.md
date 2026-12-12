@@ -17,10 +17,11 @@ The template lists every metric. Input and output paths are relative to the
 YAML file, not the shell's current directory.
 
 Unknown or repeated YAML settings are rejected with the offending key and line
-number. Metric names are case-insensitive, and duplicate names differing only
-by case are rejected. If omitted, `bootstrap_method` defaults to `replacement`
-and `significance_multiplier` defaults to `1.645`. Both selected values appear
-in the report.
+number. YAML merge keys (`<<: *anchor`) are not supported and are rejected
+as unknown settings. Metric names are case-insensitive, and duplicate names
+differing only by case are rejected. If omitted, `bootstrap_method` defaults
+to `replacement` and `significance_multiplier` defaults to `1.645`. Both
+selected values appear in the report.
 
 Template generation refuses to replace an existing file. To replace one
 intentionally, run `python scripts/qualstat.py --write-template --force`, or

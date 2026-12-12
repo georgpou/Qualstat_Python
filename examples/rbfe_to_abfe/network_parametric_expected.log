@@ -1,0 +1,19 @@
+Python QualStat
+Analysis: ABFE
+Input: <ABSOLUTE_PATH_TO_NETWORK_DATA>
+Energy unit: kJ/mol
+Records: 4
+Bootstrap rounds: 1000
+Bootstrap method: network_parametric
+Significance multiplier: 1.645
+Seed: 2026
+Point estimates: weighted NumPy fit of the original RBFE network, mean-aligned to the original experimental values
+Experimental input: <ABSOLUTE_PATH_TO_EXPERIMENTAL_DATA>
+Uncertainty method: independent Gaussian draws per RBFE edge, fixed weighted NumPy fit, and one experimental draw per ligand used for both alignment and scoring
+Assumption: RBFE edge errors are independent. Experimental uncertainties are independent across ligands
+
+Metric          Estimate    Bootstrap SD  Valid rounds
+------------------------------------------------------
+MAD        0.03194279946   0.06329758031          1000
+RMSD       0.03951381523    0.0718566368          1000
+MSD                    0  5.52137349e-16          1000
