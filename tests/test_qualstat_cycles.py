@@ -13,7 +13,6 @@ class QualStatCycleTests(unittest.TestCase):
         cls.qs = load_script_module("qualstat.py", "qualstat_cycles_test")
 
     def rbfe_data(self, ligand_a, ligand_b, values, uncertainties):
-        n_records = len(values)
         return self.qs.Dataset(
             ligand_a=tuple(ligand_a),
             ligand_b=tuple(ligand_b),
