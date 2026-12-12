@@ -16,6 +16,6 @@ Assumption: RBFE edge errors are independent. Experimental uncertainties are ind
 
 Metric          Estimate    Bootstrap SD  Valid rounds
 ------------------------------------------------------
-MAD        0.03194279946   0.06329758031          1000
-RMSD       0.03951381523    0.0718566368          1000
-MSD                    0  5.52137349e-16          1000
+MAD        0.03194279946   0.06087101576          1000
+RMSD       0.03951381523   0.06851927847          1000
+MSD                    0 5.301407994e-16          1000

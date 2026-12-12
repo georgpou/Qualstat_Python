@@ -205,7 +205,21 @@ def _build_femap(network: pd.DataFrame):
 def _energy_operator(
     network: pd.DataFrame, edge_weights: str = "uncertainty"
 ) -> tuple[list[object], np.ndarray]:
+    """Return ``(ligands, operator)``; see ``_energy_operator_with_precision``."""
+    ligands, operator, _, _ = _energy_operator_with_precision(network, edge_weights)
+    return ligands, operator
+
+
+def _energy_operator_with_precision(
+    network: pd.DataFrame, edge_weights: str = "uncertainty"
+) -> tuple[list[object], np.ndarray, float, float]:
     """Map edge differences to zero-mean energies using a stable weighted fit.
+
+    Returns ``(ligands, operator, condition_number, roundoff)``. The last
+    two describe the precision of this fit: ``condition_number`` is that of
+    the weighted reduced incidence matrix, and ``roundoff`` (kJ/mol) is the
+    first-order closure roundoff estimate checked below. ``qualstat.py``
+    uses them to tell roundoff from real differences.
 
     ``edge_weights`` selects the objective. ``uncertainty`` minimises
     sum(((d - A G)_i / sigma_i)^2) with the supplied edge SDs sigma_i.
@@ -364,7 +378,7 @@ def _energy_operator(
     operator -= operator.mean(axis=0, keepdims=True)
     if not np.isfinite(operator).all():
         raise ValueError(f"The {fit_name} RBFE fit is numerically unresolved")
-    return ligands, operator
+    return ligands, operator, float(condition_number), float(roundoff)
 
 
 def _fit_network_numpy(

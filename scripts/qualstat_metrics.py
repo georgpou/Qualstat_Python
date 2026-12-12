@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 import math
+import sys
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
@@ -37,13 +38,20 @@ METRIC_DESCRIPTIONS = {
 }
 
 
-# Margin, in the input energy unit, by which a taux pair difference must
-# exceed its cutoff. Subtracting two three-decimal values in float64 can land
-# just above or below an exact decimal cutoff (-38.355 - -40 gives
-# 1.6450000000000031), so without a margin a common energy shift could change
-# which pairs count. 1e-5 is far above that roundoff and 100 times finer than
-# three-decimal input, so the strict ">" rule is kept for every real pair.
-TAUX_CUTOFF_MARGIN = 1.0e-5
+# Roundoff allowance for the taux rule |x_i - x_j| > multiplier * hypot(sd_i,
+# sd_j), in units of float64 machine epsilon (eps) times the magnitudes
+# involved. Subtracting two decimal inputs can land just above or below an
+# exact decimal cutoff (-38.355 - -40 gives 1.6450000000000031), so a plain
+# ">" lets roundoff decide pairs that sit on the cutoff, and a common energy
+# shift can flip them. Every input is a decimal rounded to float64 (relative
+# error at most eps / 2), and the subtraction, hypot (under 1 ulp from
+# Python 3.10) and multiplication each round once. To first order the
+# computed margin |x_i - x_j| - cutoff is therefore off by at most
+# eps * (|x_i| + |x_j|) + 2.5 * eps * cutoff. A pair counts when its margin
+# exceeds 4 * eps * (|x_i| + |x_j| + cutoff), which covers that bound with
+# room to spare. For energies near 30 kJ/mol the allowance is about 3e-14,
+# so any pair that exceeds its cutoff by a representable amount still counts.
+CUTOFF_ROUNDOFF_EPS = 4.0
 
 
 @dataclass(frozen=True)
@@ -130,6 +138,25 @@ def _average_ranks(values: Sequence[float]) -> tuple[float, ...]:
     return tuple(ranks)
 
 
+def exceeds_cutoff(
+    value_i: float, value_j: float, sd_i: float, sd_j: float, multiplier: float
+) -> bool:
+    """Return whether |value_i - value_j| > multiplier * hypot(sd_i, sd_j).
+
+    This is the strict taux significance rule for two input values. A pair
+    whose margin over the cutoff is within float64 roundoff of zero counts
+    as on the cutoff and is excluded (see CUTOFF_ROUNDOFF_EPS), so the
+    decision does not depend on how the inputs happen to round.
+    """
+    cutoff = multiplier * math.hypot(sd_i, sd_j)
+    allowance = (
+        CUTOFF_ROUNDOFF_EPS
+        * sys.float_info.epsilon
+        * (abs(value_i) + abs(value_j) + cutoff)
+    )
+    return abs(value_i - value_j) - cutoff > allowance
+
+
 def build_metric_context(data: Dataset, multiplier: float) -> MetricContext:
     """Select eligible comparisons using the current rows."""
     n_records = len(data.calculated)
@@ -142,17 +169,18 @@ def build_metric_context(data: Dataset, multiplier: float) -> MetricContext:
     taux_pairs = []
     for i in range(n_records):
         for j in range(i + 1, n_records):
-            calculated_cutoff = multiplier * math.hypot(
-                data.calculated_uncertainty[i], data.calculated_uncertainty[j]
-            )
-            experimental_cutoff = multiplier * math.hypot(
-                data.experimental_uncertainty[i], data.experimental_uncertainty[j]
-            )
-            if (
-                abs(data.calculated[i] - data.calculated[j]) - calculated_cutoff
-                > TAUX_CUTOFF_MARGIN
-                and abs(data.experimental[i] - data.experimental[j]) - experimental_cutoff
-                > TAUX_CUTOFF_MARGIN
+            if exceeds_cutoff(
+                data.calculated[i],
+                data.calculated[j],
+                data.calculated_uncertainty[i],
+                data.calculated_uncertainty[j],
+                multiplier,
+            ) and exceeds_cutoff(
+                data.experimental[i],
+                data.experimental[j],
+                data.experimental_uncertainty[i],
+                data.experimental_uncertainty[j],
+                multiplier,
             ):
                 taux_pairs.append((i, j))
 

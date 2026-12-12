@@ -110,16 +110,23 @@ values, as for the existing parametric method. For `taux`, calculated pair
 cutoffs use uncertainty propagated through the difference between the two
 fit-operator rows.
 
-The float64 fit cannot return mathematically equal energies exactly; they
-differ by roundoff that depends on the edge order. Fitted energies that agree
-within 1e-5 kJ/mol (ten times the largest roundoff `rbfe_to_abfe` accepts per
-energy, and 100 times finer than three-decimal input) are therefore given one
-shared value before the metrics are scored. Ties then rank as ties for `rho`,
-`tau` and `PI`, and a constant prediction leaves `R` and `rho` undefined. For
-the same reason a `taux` pair counts only if each difference exceeds its
-cutoff by more than 1e-5 kJ/mol, so a pair exactly at the cutoff is excluded
-whatever the edge order or the experimental offset. Bootstrap draws are not
-merged, because random draws do not produce exact ties.
+The float64 fit cannot return mathematically equal energies exactly, and its
+roundoff depends on the order of the edges. QualStat therefore fits the edges
+in one fixed order, sorted by ligand labels, so every reported number,
+including the bootstrap SDs, is the same for any row order of the network
+CSV. Fitted energies that agree within ten times this fit's own roundoff
+estimate (from its condition number and closure roundoff; about 1e-13 kJ/mol
+for well-conditioned networks) are given one shared value before the metrics
+are scored. Ties then rank as ties for `rho`, `tau` and `PI`, and a constant
+prediction leaves `R` and `rho` undefined. A run of energies is merged only if
+its whole range is within that tolerance, so small real differences are never
+chained into one tie. For the same reason a calculated `taux` pair counts only
+if its difference exceeds its cutoff by more than the fit's roundoff, so a
+pair exactly at the cutoff is excluded whatever the edge order or the
+experimental offset, while a pair above it by any real margin counts. The
+experimental side uses the rule for direct input described under "Metric
+definitions". Bootstrap draws are not merged, because random draws do not
+produce exact ties.
 
 The optional `edge_weights` key selects the network fit. The default,
 `edge_weights: uncertainty`, weights each edge by 1/SD^2 (the Cinnabar
@@ -353,10 +360,13 @@ Let `c_i` be calculated values, `e_i` experimental values, and
 `tau`, `taux`, `taur`, and `taurx` return `nan` when no eligible comparisons
 exist. A `taux` pair is significant when both its calculated and its
 experimental difference exceed `significance_multiplier` times the combined
-uncertainty. The difference must exceed that cutoff by more than 1e-5 energy
-units, so a pair exactly at the cutoff is excluded even when float64
-subtraction rounds it slightly above (for example, -38.355 - -40 gives
-1.6450000000000031). The margin is 100 times finer than three-decimal input. Other mathematically undefined values, such as correlation with a
+uncertainty. The comparison is strict, but a margin over the cutoff that lies
+within float64 roundoff counts as on the cutoff: the difference must exceed
+the cutoff by more than 4 x machine epsilon x (|x_i| + |x_j| + cutoff), about
+3e-14 for energies near 30. A pair exactly at the cutoff is therefore excluded
+even when float64 subtraction rounds it slightly above (for example,
+-38.355 - -40 gives 1.6450000000000031), and a pair above the cutoff by any
+real margin counts. Other mathematically undefined values, such as correlation with a
 constant vector, also appear as `nan` without stopping the remaining metrics.
 
 ## RBFE cycle analysis

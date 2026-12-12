@@ -24,6 +24,7 @@ from qualstat_metrics import (
     MetricContext,
     build_metric_context,
     evaluate_metric,
+    exceeds_cutoff,
 )
 
 
@@ -68,17 +69,18 @@ EXPERIMENTAL_HEADERS = (
     ("ligand", "DG_exp_kJ_mol", "DG_exp_uncertainty_kJ_mol"),
 )
 
-# Smallest fitted-energy difference (kJ/mol) that network_parametric treats as
-# real. The SVD fit cannot return mathematically equal energies exactly: they
-# differ by float64 roundoff that depends on the edge order. rbfe_to_abfe
-# rejects any fit whose estimated roundoff exceeds MAX_FIT_ROUNDOFF_KJ_MOL
-# (1e-6) per energy, so a pair difference can carry up to about twice that.
-# Ten times the limit leaves room for that doubling and for the estimate
-# being first order. It is still 100 times finer than the three-decimal
-# resolution of the input energies. Differences at or below this value count
-# as ties, and pair differences must clear a significance cutoff by more
-# than it.
-NUMERICAL_TOLERANCE_KJ_MOL = 10.0 * rbfe_to_abfe.MAX_FIT_ROUNDOFF_KJ_MOL
+# Safety factor on a network fit's own first-order roundoff estimate. The SVD
+# fit cannot return mathematically equal energies exactly, and a difference
+# that equals a taux cutoff can come out just above or below it.
+# network_parametric therefore treats a fitted difference as zero (a tie), or
+# as on the cutoff, when it lies within FIT_ROUNDOFF_FACTOR times the roundoff
+# estimated from this fit's condition number and closure roundoff (see
+# read_network_dataset and _network_metric_context). The estimate covers one
+# energy and is first order; a decision compares a difference of two
+# energies, so ten times leaves room for both. For well-conditioned fits the
+# resulting tolerance is about 1e-13 kJ/mol, so real differences far below
+# the input resolution still count.
+FIT_ROUNDOFF_FACTOR = 10.0
 
 TEMPLATE_TEXT = """# CSV file containing ABFE values or directed RBFE transformations.
 input_file: results.csv
@@ -192,6 +194,13 @@ class NetworkBootstrap:
     operator: np.ndarray
     edge_values: tuple[float, ...]
     edge_uncertainties: tuple[float, ...]
+    # Precision of this fit, used to tell roundoff from real differences.
+    # operator_error bounds the error of the computed operator,
+    # eps * condition_number * ||operator||_F (a perturbed inverse is off by
+    # about eps * kappa times its norm). fit_roundoff (kJ/mol) is the
+    # first-order closure roundoff from rbfe_to_abfe.
+    operator_error: float
+    fit_roundoff: float
     experimental_uncertainty_supplied: bool = True
 
 
@@ -457,26 +466,28 @@ def read_dataset(config: Config) -> Dataset:
     )
 
 
-def _merge_numerical_ties(values: np.ndarray) -> np.ndarray:
+def _merge_numerical_ties(values: np.ndarray, tolerance: float) -> np.ndarray:
     """Give fitted energies that agree within roundoff one shared value.
 
-    The values are sorted, and a new group starts wherever the gap to the
-    previous value exceeds NUMERICAL_TOLERANCE_KJ_MOL. Every member of a
-    group then receives the group mean, so ties are exact for the metrics
-    (average ranks, constant-vector checks, tie rules of tau and PI) and the
-    overall mean, hence the alignment, is unchanged up to rounding. Sorting
-    makes the grouping independent of the edge order.
+    The values are sorted and split into runs wherever the gap to the
+    previous value exceeds ``tolerance``. A run is a tie only if its whole
+    span (largest minus smallest) is within ``tolerance``. Its members then
+    receive the run mean, so ties are exact for the metrics (average ranks,
+    constant-vector checks, tie rules of tau and PI) and the overall mean,
+    hence the alignment, is unchanged up to rounding. A wider run is left as
+    computed: roundoff cannot spread equal energies that far, so at least
+    one of its gaps is a real difference, and chaining the gaps together
+    would invent ties between clearly different energies. Sorting makes the
+    result independent of the order of ``values``.
     """
     order = np.argsort(values, kind="stable")
     merged = values.copy()
     start = 0
     for end in range(1, len(order) + 1):
-        if (
-            end == len(order)
-            or values[order[end]] - values[order[end - 1]] > NUMERICAL_TOLERANCE_KJ_MOL
-        ):
+        if end == len(order) or values[order[end]] - values[order[end - 1]] > tolerance:
             group = order[start:end]
-            merged[group] = math.fsum(values[group].tolist()) / len(group)
+            if values[group[-1]] - values[group[0]] <= tolerance:
+                merged[group] = math.fsum(values[group].tolist()) / len(group)
             start = end
     return merged
 
@@ -506,8 +517,19 @@ def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
     )
     rbfe_to_abfe._validate_inputs(network, experimental)
     rbfe_to_abfe._check_connected(network)
+    # Fit the edges in one fixed order, sorted by ligand labels (each
+    # unordered pair occurs once, so the order is unique). float64 roundoff
+    # in the fit depends on the row order, so without this the CSV row order
+    # could decide ties and taux pairs that sit on a tolerance. Sorting makes
+    # every reported number, including which random draw each edge receives,
+    # independent of the row order.
+    network = network.sort_values(
+        ["ligand_A", "ligand_B"], key=lambda column: column.astype(str), ignore_index=True
+    )
 
-    ligands, operator = rbfe_to_abfe._energy_operator(network, config.edge_weights)
+    ligands, operator, condition_number, fit_roundoff = (
+        rbfe_to_abfe._energy_operator_with_precision(network, config.edge_weights)
+    )
     edge_values = pd.to_numeric(network["DDG_kJ_mol"], errors="coerce").to_numpy(
         dtype=float
     )
@@ -543,7 +565,18 @@ def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
     experimental_mean = math.fsum(experimental_values.tolist()) / len(ligands)
     calculated_mean = math.fsum(calculated_values.tolist()) / len(ligands)
     calculated_values += experimental_mean - calculated_mean
-    calculated_values = _merge_numerical_ties(calculated_values)
+    # Roundoff of one aligned energy, in kJ/mol: the operator error applied to
+    # the edge values, one rounding of the aligned value, and the fit's
+    # closure roundoff. Energies closer than FIT_ROUNDOFF_FACTOR times this
+    # are mathematically equal for all the fit can tell.
+    eps = np.finfo(float).eps
+    operator_error = eps * condition_number * float(np.linalg.norm(operator))
+    tie_tolerance = FIT_ROUNDOFF_FACTOR * (
+        operator_error * float(np.linalg.norm(edge_values))
+        + eps * float(np.abs(calculated_values).max())
+        + fit_roundoff
+    )
+    calculated_values = _merge_numerical_ties(calculated_values, tie_tolerance)
 
     data = Dataset(
         ligand_a=tuple(str(ligand) for ligand in ligands),
@@ -559,6 +592,8 @@ def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
         operator=operator,
         edge_values=tuple(float(value) for value in edge_values),
         edge_uncertainties=tuple(float(value) for value in edge_uncertainties),
+        operator_error=operator_error,
+        fit_roundoff=fit_roundoff,
         experimental_uncertainty_supplied=experimental_uncertainty_supplied,
     )
     return data, bootstrap
@@ -627,34 +662,48 @@ def _network_metric_context(
 ) -> MetricContext:
     """Freeze metric eligibility, using correlated fit errors for ``taux`` pairs.
 
-    A pair counts only if each difference exceeds its cutoff by more than
-    NUMERICAL_TOLERANCE_KJ_MOL. This keeps the strict ``>`` rule while
-    stopping roundoff from deciding a pair that sits on the cutoff. The
-    fitted difference comes straight from the operator rows and the edge
-    values, so it does not depend on the experimental alignment offset.
+    The calculated side keeps the strict ``>`` rule, but a margin over the
+    cutoff that lies within this fit's roundoff counts as on the cutoff, so
+    roundoff cannot decide a pair that sits on it. The fitted difference
+    comes straight from the operator rows and the edge values, so it does
+    not depend on the experimental alignment offset.
+
+    The roundoff allowance has two parts. The computed operator is off by
+    at most about ``bootstrap.operator_error`` (eps * kappa * ||operator||_F),
+    so the computed difference is off by about that times ||d|| and the
+    computed cutoff by about that times multiplier * max(sd). Cycles that do
+    not close add the fit's closure roundoff once for the difference and
+    once, scaled by the multiplier, for its SD. FIT_ROUNDOFF_FACTOR covers
+    the two energies in each difference and the first-order estimates. The
+    allowance is the same for every pair. The experimental side uses the
+    direct-input rule, ``exceeds_cutoff``.
     """
     context = build_metric_context(data, multiplier)
     operator = bootstrap.operator
     edge_values = np.asarray(bootstrap.edge_values, dtype=float)
     edge_uncertainties = np.asarray(bootstrap.edge_uncertainties, dtype=float)
+    allowance = FIT_ROUNDOFF_FACTOR * (
+        bootstrap.operator_error
+        * (
+            float(np.linalg.norm(edge_values))
+            + multiplier * float(edge_uncertainties.max())
+        )
+        + (1.0 + multiplier) * bootstrap.fit_roundoff
+    )
     taux_pairs = []
     for i in range(len(data.calculated)):
         for j in range(i + 1, len(data.calculated)):
             difference_row = operator[i] - operator[j]
             calculated_difference = abs(float(difference_row @ edge_values))
-            calculated_difference_uncertainty = float(
+            calculated_cutoff = multiplier * float(
                 np.hypot.reduce(difference_row * edge_uncertainties)
             )
-            experimental_difference_uncertainty = math.hypot(
-                data.experimental_uncertainty[i], data.experimental_uncertainty[j]
-            )
-            if (
-                calculated_difference
-                - multiplier * calculated_difference_uncertainty
-                > NUMERICAL_TOLERANCE_KJ_MOL
-                and abs(data.experimental[i] - data.experimental[j])
-                - multiplier * experimental_difference_uncertainty
-                > NUMERICAL_TOLERANCE_KJ_MOL
+            if calculated_difference - calculated_cutoff > allowance and exceeds_cutoff(
+                data.experimental[i],
+                data.experimental[j],
+                data.experimental_uncertainty[i],
+                data.experimental_uncertainty[j],
+                multiplier,
             ):
                 taux_pairs.append((i, j))
     return replace(context, taux_pairs=tuple(taux_pairs))
