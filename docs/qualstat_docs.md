@@ -2,7 +2,7 @@
 
 `scripts/qualstat.py` compares calculated and experimental ABFE or RBFE values.
 It preserves legacy QualStat definitions, adds ordinary Spearman `rho` and the
-orientation-independent extension `rho2`, supports two bootstrap methods, and can
+orientation-independent extension `rho2`, supports three bootstrap methods, and can
 inspect RBFE cycle closure.
 
 ## Run the program
@@ -15,6 +15,12 @@ python scripts/qualstat.py --help
 
 The template lists every metric. Input and output paths are relative to the
 YAML file, not the shell's current directory.
+
+Unknown or repeated YAML settings are rejected with the offending key and line
+number. Metric names are case-insensitive, and duplicate names differing only
+by case are rejected. If omitted, `bootstrap_method` defaults to `replacement`
+and `significance_multiplier` defaults to `1.645`. Both selected values appear
+in the report.
 
 Template generation refuses to replace an existing file. To replace one
 intentionally, run `python scripts/qualstat.py --write-template --force`, or
@@ -52,6 +58,50 @@ Self-edges and repeated unordered ligand pairs are rejected. Thus `A -> B` and
 Calculated and experimental values must use the same unit. The program prints
 the `energy_unit` label but does not convert values.
 
+### Fit an RBFE network for ABFE statistics
+
+For `analysis_type: abfe`, the optional `bootstrap_method: network_parametric`
+uses `input_file` for the original RBFE network and requires a separate
+`experimental_file`. This method requires `energy_unit: kJ/mol`. The network
+CSV uses the `rbfe_to_abfe` schema:
+
+```csv
+ligand_A,ligand_B,DDG_kJ_mol,DDG_uncertainty_kJ_mol
+A,B,2.0,0.3
+```
+
+The experimental CSV has one row per network ligand and can include an
+optional uncertainty column:
+
+```csv
+ligand,DG_exp_kJ_mol,DG_exp_uncertainty_kJ_mol
+A,-25.0,0.4
+B,-23.0,0.0
+```
+
+Ligand IDs are matched literally, so the experimental rows can use any order.
+If the uncertainty column is absent, its values are treated as zero. Supplied
+experimental uncertainties must be finite and non-negative. RBFE edge
+uncertainties must be positive as in `rbfe_to_abfe`.
+
+Point estimates use the weighted NumPy fit of the original network and are
+shifted so their mean matches the original experimental mean. Each bootstrap
+round draws every RBFE edge once from its reported Gaussian uncertainty, then
+uses the precomputed weighted-fit operator to produce correlated ligand
+energies. Edge errors are assumed independent. Each experimental ligand is
+also drawn once per round. That same draw sets the alignment mean and is used
+to score the metrics. A zero experimental uncertainty leaves that ligand
+fixed. The mean signed residual is therefore zero in every round up to
+floating-point precision. Metric eligibility is fixed from the original
+values, as for the existing parametric method. For `taux`, calculated pair
+cutoffs use uncertainty propagated through the difference between the two
+fit-operator rows.
+
+This method avoids treating correlated fitted ligand energies as independent
+draws. The other methods remain available: `replacement` resamples complete
+rows, and `parametric` independently draws each calculated and experimental
+row energy from the supplied uncertainties.
+
 ## What belongs in an uncertainty column?
 
 Use the **one-sigma standard uncertainty of the reported energy**, not
@@ -74,9 +124,10 @@ independent information, so `s / sqrt(n)` may then be too optimistic.
 
 ## Bootstrap sampling
 
-Choose `bootstrap_method: replacement` (the default) or
-`bootstrap_method: parametric` in the YAML file. Both use `bootstrap_rounds`
-rounds and report the method in the output log.
+Choose `bootstrap_method: replacement` (the default),
+`bootstrap_method: parametric`, or (for network-based ABFE) `network_parametric`
+in the YAML file. All use `bootstrap_rounds` rounds and report the method in
+the output log.
 
 - **Replacement:** Draw as many complete CSV rows as the input contains, with
   replacement. For example, three rows might yield `(2, 2, 0)`. Names, values,
@@ -90,23 +141,38 @@ rounds and report the method in the output log.
   and held fixed over the draws, as in the Fortran `init()` routine. Zero
   experimental uncertainty freezes those draws, but significance selections
   still use the experimental values (including ties and zeros).
+- **Network parametric (ABFE):** Use the original RBFE network in `input_file`
+  and a separate `experimental_file`. Draw independent Gaussian errors for
+  each edge and apply one fixed weighted fit to each draw. Draw each
+  experimental ligand once per round, use the same draw for alignment and
+  scoring, and hold metric eligibility fixed at the original values. See the
+  preceding section for the input schemas and alignment details.
 
-The `Estimate` column uses the original rows under either method.
+The `Estimate` column uses the original input under each method.
 `Bootstrap SD` is the sample standard deviation across finite round values;
 `Valid rounds` counts rounds where that metric was defined. If fewer than two
 rounds have finite values, the SD is `nan`.
 
 With replacement, uncertainty columns do not perturb energies; they still
 determine significant pairs for `taux` and `taurx` and contribute to RBFE cycle
-uncertainties. With either method, cycle closure uses the original input values
+uncertainties. For raw RBFE data, cycle closure uses the original input values
 and uncertainties. `random_seed` reproduces the same draws; set it to `null`
 for a random seed.
 
-## Recommended RBFE statistics
+## Metric recommendations
 
-Accuracy metrics should be the main RBFE summaries. The default template uses
-`MAD`, `RMSD`, `taurx`, and `r22`, matching this project's established
-practice.
+### Direct ABFE comparisons
+
+For independently calculated ABFE values, use `MAD` and `RMSD` to summarize
+error magnitude, `MSD` for signed bias, and `R` and `rho` for linear and rank
+association.
+
+### Raw directed RBFE edges
+
+For RBFE edges, the default template uses `MAD`, `RMSD`, `taurx`, and `r22`,
+matching this project's established practice. All four are invariant to
+reversing any edge, which negates both its calculated and experimental
+values. Use `MAD` and `RMSD` as the main accuracy measures.
 
 | Metric class | Metrics | Orientation behavior |
 |---|---|---|
@@ -114,7 +180,7 @@ practice.
 | Preferred legacy RBFE | `taurx`, `r22` | Invariant |
 | Optional project extension | `rho2` | Invariant |
 | Other invariant summaries | `MQ`, `Q`, `AbsMed`, `taur`, `slope2`, `max` | Invariant |
-| Do not use on raw RBFE edges | `MADtr`, `r2`, `PI`, `MSD`, `Median`, `slope`, `inter`, `multi`, `tau`, `taux`, `regMAD`, `ROCar`, `R`, `rho` | Depends on chosen edge directions |
+| Direction-sensitive on raw edges | `MADtr`, `r2`, `PI`, `MSD`, `Median`, `slope`, `inter`, `multi`, `tau`, `taux`, `regMAD`, `ROCar`, `R`, `rho` | Depends on chosen edge directions |
 
 Hahn et al. show that ordinary correlation values for an RBFE edge set can be
 changed simply by reversing edge definitions and recommend accuracy measures
@@ -136,6 +202,16 @@ doubled dataset—and therefore `rho2`—unchanged. Unlike Spearman correlation 
 absolute magnitudes, `rho2` retains whether the calculated and experimental
 signs agree. Because it is not a standard statistic, publications should state
 this definition explicitly rather than calling it ordinary Spearman `rho`.
+
+### Reconstructed ligand values from an RBFE network
+
+Use Spearman `rho` for ranking and Pearson `R` for linear association. The common shift
+is chosen to match the experimental mean, so `MSD` is zero by construction
+and does not validate the absolute energy offset. `MAD` and `RMSD` describe
+errors after this alignment. Use `network_parametric` when bootstrap errors
+should propagate RBFE edge uncertainties through the network fit and retain
+the resulting correlations between ligand values. See
+[network parametric sampling](#fit-an-rbfe-network-for-abfe-statistics).
 
 ## Metric definitions
 

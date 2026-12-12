@@ -13,8 +13,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Sequence
 
+import numpy as np
+import pandas as pd
 import yaml
 
+import rbfe_to_abfe
 from qualstat_metrics import (
     Dataset,
     METRIC_DESCRIPTIONS,
@@ -24,7 +27,22 @@ from qualstat_metrics import (
 )
 
 
-_CANONICAL_METRICS = {name.lower(): name for name in METRIC_DESCRIPTIONS}
+_CANONICAL_METRICS = {name.casefold(): name for name in METRIC_DESCRIPTIONS}
+_CONFIG_KEYS = frozenset(
+    {
+        "input_file",
+        "experimental_file",
+        "output_file",
+        "analysis_type",
+        "energy_unit",
+        "bootstrap_rounds",
+        "bootstrap_method",
+        "random_seed",
+        "significance_multiplier",
+        "statistics",
+        "cycle_analysis",
+    }
+)
 
 ABFE_HEADER = (
     "ligand",
@@ -58,10 +76,15 @@ energy_unit: kJ/mol
 # For a mean of n independent repeats estimated from their sample SD s, use
 # the standard error s / sqrt(n); for triplicates, use s / sqrt(3).
 
-# Number of rounds and sampling method: replacement or parametric.
+# Number of rounds and sampling method: replacement, parametric, or
+# network_parametric (ABFE only, uses the original RBFE network in input_file).
 # Parametric draws both energies from their CSV one-sigma uncertainties.
 bootstrap_rounds: 1000
 bootstrap_method: replacement
+
+# network_parametric only: experimental values used to align the fitted network.
+# Experimental uncertainty is optional in that CSV (DG_exp_uncertainty_kJ_mol).
+# experimental_file: experimental.csv
 
 # Integer seed for reproducible results, or null for a random seed.
 random_seed: 2026
@@ -114,6 +137,7 @@ class Config:
     statistics: tuple[str, ...]
     cycle_analysis: bool
     bootstrap_method: str = "replacement"
+    experimental_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -129,6 +153,15 @@ class CycleResult:
     ligands: tuple[str, ...]
     closure: float
     uncertainty: float
+
+
+@dataclass(frozen=True)
+class NetworkBootstrap:
+    """Fixed linear fit used to transform repeated independent edge draws."""
+
+    operator: np.ndarray
+    edge_values: tuple[float, ...]
+    edge_uncertainties: tuple[float, ...]
 
 
 def write_template(
@@ -149,6 +182,41 @@ def _require_mapping(document: object) -> dict:
     return document
 
 
+def _validate_yaml_keys(root: yaml.Node | None) -> None:
+    """Reject unknown or duplicate config and metric keys before YAML construction."""
+    if not isinstance(root, yaml.MappingNode):
+        return
+
+    seen = set()
+    for key_node, value_node in root.value:
+        key = key_node.value if isinstance(key_node, yaml.ScalarNode) else "<non-scalar key>"
+        line = key_node.start_mark.line + 1
+        if key in seen:
+            raise ValueError(f"duplicate YAML setting: {key} at line {line}")
+        seen.add(key)
+        if key not in _CONFIG_KEYS:
+            raise ValueError(f"unknown YAML setting: {key} at line {line}")
+        if key == "statistics":
+            _validate_statistic_yaml_keys(value_node)
+
+
+def _validate_statistic_yaml_keys(node: yaml.Node) -> None:
+    """Reject unknown and repeated statistic names while their YAML lines are available."""
+    if not isinstance(node, yaml.MappingNode):
+        return
+
+    seen = set()
+    for key_node, _ in node.value:
+        key = key_node.value if isinstance(key_node, yaml.ScalarNode) else "<non-scalar key>"
+        line = key_node.start_mark.line + 1
+        normalized = key.casefold()
+        if normalized in seen:
+            raise ValueError(f"duplicate statistic: {key} at line {line}")
+        seen.add(normalized)
+        if normalized not in _CANONICAL_METRICS:
+            raise ValueError(f"unknown statistic: {key} at line {line}")
+
+
 def _required(document: dict, key: str):
     if key not in document:
         raise ValueError(f"missing required YAML setting: {key}")
@@ -158,7 +226,9 @@ def _required(document: dict, key: str):
 def load_config(path: Path) -> Config:
     path = Path(path).expanduser().resolve()
     with path.open(encoding="utf-8") as handle:
-        document = _require_mapping(yaml.safe_load(handle))
+        source = handle.read()
+    _validate_yaml_keys(yaml.compose(source, Loader=yaml.SafeLoader))
+    document = _require_mapping(yaml.safe_load(source))
 
     analysis_type = str(_required(document, "analysis_type")).lower()
     if analysis_type not in {"abfe", "rbfe"}:
@@ -168,8 +238,26 @@ def load_config(path: Path) -> Config:
     if type(rounds) is not int or rounds < 2:
         raise ValueError("bootstrap_rounds must be an integer of at least 2")
     bootstrap_method = document.get("bootstrap_method", "replacement")
-    if bootstrap_method not in ("replacement", "parametric") or type(bootstrap_method) is not str:
-        raise ValueError("bootstrap_method must be 'replacement' or 'parametric'")
+    valid_methods = ("replacement", "parametric", "network_parametric")
+    if type(bootstrap_method) is not str or bootstrap_method not in valid_methods:
+        raise ValueError(
+            "bootstrap_method must be 'replacement', 'parametric', or 'network_parametric'"
+        )
+    if bootstrap_method == "network_parametric":
+        if analysis_type != "abfe":
+            raise ValueError("network_parametric requires analysis_type: abfe")
+        if "experimental_file" not in document:
+            raise ValueError("missing required YAML setting: experimental_file")
+        raw_experimental_file = document["experimental_file"]
+        if (
+            not isinstance(raw_experimental_file, str)
+            or not raw_experimental_file.strip()
+        ):
+            raise ValueError("experimental_file must be a non-empty path")
+    elif "experimental_file" in document:
+        raise ValueError(
+            "experimental_file is only valid with bootstrap_method: network_parametric"
+        )
 
     raw_statistics = _required(document, "statistics")
     if not isinstance(raw_statistics, dict):
@@ -177,7 +265,7 @@ def load_config(path: Path) -> Config:
     selected = []
     seen = set()
     for raw_name, enabled in raw_statistics.items():
-        key = str(raw_name).lower()
+        key = str(raw_name).casefold()
         if key not in _CANONICAL_METRICS:
             raise ValueError(f"unknown statistic: {raw_name}")
         canonical = _CANONICAL_METRICS[key]
@@ -202,6 +290,8 @@ def load_config(path: Path) -> Config:
     energy_unit = document.get("energy_unit", "kJ/mol")
     if not isinstance(energy_unit, str) or not energy_unit.strip():
         raise ValueError("energy_unit must be a non-empty string")
+    if bootstrap_method == "network_parametric" and energy_unit.strip() != "kJ/mol":
+        raise ValueError("network_parametric requires energy_unit: kJ/mol")
 
     cycle_analysis = document.get("cycle_analysis", False)
     if type(cycle_analysis) is not bool:
@@ -210,7 +300,17 @@ def load_config(path: Path) -> Config:
     base = path.parent
     input_file = (base / str(_required(document, "input_file"))).expanduser().resolve()
     output_file = (base / str(_required(document, "output_file"))).expanduser().resolve()
-    if _same_file(output_file, input_file) or _same_file(output_file, path):
+    experimental_file = (
+        (base / document["experimental_file"]).expanduser().resolve()
+        if bootstrap_method == "network_parametric"
+        else None
+    )
+    protected_inputs = [input_file, path]
+    if experimental_file is not None:
+        protected_inputs.append(experimental_file)
+    if any(_same_file(output_file, protected) for protected in protected_inputs):
+        if bootstrap_method == "network_parametric":
+            raise ValueError("output_file must differ from all input files")
         raise ValueError("output_file must differ from the input CSV and YAML configuration")
     return Config(
         input_file=input_file,
@@ -223,6 +323,7 @@ def load_config(path: Path) -> Config:
         statistics=tuple(selected),
         cycle_analysis=cycle_analysis,
         bootstrap_method=bootstrap_method,
+        experimental_file=experimental_file,
     )
 
 
@@ -315,6 +416,69 @@ def read_dataset(config: Config) -> Dataset:
     )
 
 
+def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
+    """Fit the original RBFE network and align its energies to experimental means."""
+    if config.experimental_file is None:
+        raise ValueError("experimental_file is required for network_parametric")
+
+    network, experimental = rbfe_to_abfe.read_inputs(
+        config.input_file, config.experimental_file
+    )
+    rbfe_to_abfe._validate_inputs(network, experimental)
+    rbfe_to_abfe._check_connected(network)
+
+    ligands, operator = rbfe_to_abfe._energy_operator(network)
+    edge_values = pd.to_numeric(network["DDG_kJ_mol"], errors="coerce").to_numpy(
+        dtype=float
+    )
+    edge_uncertainties = pd.to_numeric(
+        network["DDG_uncertainty_kJ_mol"], errors="coerce"
+    ).to_numpy(dtype=float)
+
+    by_ligand = experimental.set_index("ligand", verify_integrity=True).loc[ligands]
+    experimental_values = pd.to_numeric(
+        by_ligand["DG_exp_kJ_mol"], errors="coerce"
+    ).to_numpy(dtype=float)
+    if "DG_exp_uncertainty_kJ_mol" in experimental.columns:
+        experimental_uncertainties = pd.to_numeric(
+            by_ligand["DG_exp_uncertainty_kJ_mol"], errors="coerce"
+        ).to_numpy(dtype=float)
+        if (
+            not np.isfinite(experimental_uncertainties).all()
+            or np.any(experimental_uncertainties < 0.0)
+        ):
+            raise ValueError(
+                "Experimental uncertainties must contain finite non-negative numbers"
+            )
+    else:
+        experimental_uncertainties = np.zeros(len(ligands), dtype=float)
+
+    calculated_values = operator @ edge_values
+    calculated_uncertainties = np.hypot.reduce(
+        operator * edge_uncertainties[None, :], axis=1
+    )
+    experimental_mean = math.fsum(experimental_values.tolist()) / len(ligands)
+    calculated_mean = math.fsum(calculated_values.tolist()) / len(ligands)
+    calculated_values += experimental_mean - calculated_mean
+
+    data = Dataset(
+        ligand_a=tuple(str(ligand) for ligand in ligands),
+        ligand_b=None,
+        calculated=tuple(float(value) for value in calculated_values),
+        calculated_uncertainty=tuple(float(value) for value in calculated_uncertainties),
+        experimental=tuple(float(value) for value in experimental_values),
+        experimental_uncertainty=tuple(
+            float(value) for value in experimental_uncertainties
+        ),
+    )
+    bootstrap = NetworkBootstrap(
+        operator=operator,
+        edge_values=tuple(float(value) for value in edge_values),
+        edge_uncertainties=tuple(float(value) for value in edge_uncertainties),
+    )
+    return data, bootstrap
+
+
 def _resample_rows(data: Dataset, indices: Sequence[int]) -> Dataset:
     """Copy whole paired records in the sampled order."""
 
@@ -346,6 +510,59 @@ def _draw_parametric(data: Dataset, rng: random.Random) -> Dataset:
     )
 
 
+def _draw_network_parametric(
+    data: Dataset, rng: random.Random, bootstrap: NetworkBootstrap
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Draw independent RBFE edges, apply the fixed fit, and align the same experimental draw."""
+    edge_draw = np.asarray(
+        [
+            rng.gauss(mean, sigma)
+            for mean, sigma in zip(
+                bootstrap.edge_values, bootstrap.edge_uncertainties
+            )
+        ],
+        dtype=float,
+    )
+    experimental_draw = tuple(
+        rng.gauss(mean, sigma)
+        for mean, sigma in zip(data.experimental, data.experimental_uncertainty)
+    )
+    calculated_draw = bootstrap.operator @ edge_draw
+
+    # The operator is mean-centered. Recenter numerically against this exact
+    # experimental draw so every round has zero mean signed residual.
+    experimental_mean = math.fsum(experimental_draw) / len(experimental_draw)
+    calculated_mean = math.fsum(calculated_draw.tolist()) / len(calculated_draw)
+    calculated_draw += experimental_mean - calculated_mean
+    return tuple(float(value) for value in calculated_draw), experimental_draw
+
+
+def _network_metric_context(
+    data: Dataset, multiplier: float, bootstrap: NetworkBootstrap
+) -> MetricContext:
+    """Freeze metric eligibility, using correlated fit errors for ``taux`` pairs."""
+    context = build_metric_context(data, multiplier)
+    operator = bootstrap.operator
+    edge_uncertainties = np.asarray(bootstrap.edge_uncertainties, dtype=float)
+    taux_pairs = []
+    for i in range(len(data.calculated)):
+        for j in range(i + 1, len(data.calculated)):
+            calculated_difference_uncertainty = float(
+                np.hypot.reduce((operator[i] - operator[j]) * edge_uncertainties)
+            )
+            experimental_difference_uncertainty = math.hypot(
+                data.experimental_uncertainty[i], data.experimental_uncertainty[j]
+            )
+            if (
+                abs(data.calculated[i] - data.calculated[j])
+                > multiplier * calculated_difference_uncertainty
+                and abs(data.experimental[i] - data.experimental[j])
+                > multiplier * experimental_difference_uncertainty
+            ):
+                taux_pairs.append((i, j))
+    return replace(context, taux_pairs=tuple(taux_pairs))
+
+
 def run_statistics(
     data: Dataset,
     metric_names: Sequence[str],
@@ -353,11 +570,23 @@ def run_statistics(
     seed: int | None,
     multiplier: float,
     method: str = "replacement",
+    *,
+    network_bootstrap: NetworkBootstrap | None = None,
 ) -> tuple[MetricResult, ...]:
     """Estimate metrics and their spread across the selected bootstrap draws."""
-    if method not in ("replacement", "parametric"):
-        raise ValueError("method must be 'replacement' or 'parametric'")
-    context = build_metric_context(data, multiplier)
+    if method not in ("replacement", "parametric", "network_parametric"):
+        raise ValueError(
+            "method must be 'replacement', 'parametric', or 'network_parametric'"
+        )
+    if method == "network_parametric" and network_bootstrap is None:
+        raise ValueError("network_bootstrap is required for network_parametric")
+    if method != "network_parametric" and network_bootstrap is not None:
+        raise ValueError("network_bootstrap is only valid for network_parametric")
+    context = (
+        _network_metric_context(data, multiplier, network_bootstrap)
+        if network_bootstrap is not None and "taux" in metric_names
+        else build_metric_context(data, multiplier)
+    )
     estimates = {
         name: evaluate_metric(name, data.calculated, data.experimental, context)
         for name in metric_names
@@ -370,9 +599,17 @@ def run_statistics(
             indices = rng.choices(range(n_records), k=n_records)
             sampled = _resample_rows(data, indices)
             sampled_context = build_metric_context(sampled, multiplier)
-        else:
+        elif method == "parametric":
             sampled = _draw_parametric(data, rng)
             sampled_context = context  # Fortran init() fixes pair selections before the draws.
+        else:
+            calculated, experimental = _draw_network_parametric(
+                data, rng, network_bootstrap
+            )
+            sampled = replace(
+                data, calculated=calculated, experimental=experimental
+            )
+            sampled_context = context
         for name in metric_names:
             value = evaluate_metric(
                 name, sampled.calculated, sampled.experimental, sampled_context
@@ -494,16 +731,36 @@ def render_report(
         f"Energy unit: {config.energy_unit}",
         f"Records: {len(data.calculated)}",
         f"Bootstrap rounds: {config.bootstrap_rounds}",
+        f"Bootstrap method: {config.bootstrap_method}",
+        f"Significance multiplier: {config.significance_multiplier}",
         f"Seed: {seed}",
-        (
+    ]
+    if config.bootstrap_method == "network_parametric":
+        lines.extend(
+            [
+                "Point estimates: weighted NumPy fit of the original RBFE network, "
+                "mean-aligned to the original experimental values",
+                f"Experimental input: {config.experimental_file}",
+                "Uncertainty method: independent Gaussian draws per RBFE edge, "
+                "fixed weighted NumPy fit, and one experimental draw per ligand "
+                "used for both alignment and scoring",
+                "Assumption: RBFE edge errors are independent. Experimental "
+                "uncertainties are independent across ligands",
+            ]
+        )
+    else:
+        lines.append(
             "Uncertainty method: paired records sampled with replacement"
             if config.bootstrap_method == "replacement"
             else "Uncertainty method: independent Gaussian draws per record"
-        ),
-        "",
-        f"{'Metric':<8}{'Estimate':>16}{'Bootstrap SD':>16}{'Valid rounds':>14}",
-        "-" * 54,
-    ]
+        )
+    lines.extend(
+        [
+            "",
+            f"{'Metric':<8}{'Estimate':>16}{'Bootstrap SD':>16}{'Valid rounds':>14}",
+            "-" * 54,
+        ]
+    )
     for result in results:
         lines.append(
             f"{result.name:<8}"
@@ -547,7 +804,11 @@ def render_report(
 
 def run(config_path: Path) -> str:
     config = load_config(config_path)
-    data = read_dataset(config)
+    network_bootstrap = None
+    if config.bootstrap_method == "network_parametric":
+        data, network_bootstrap = read_network_dataset(config)
+    else:
+        data = read_dataset(config)
     results = run_statistics(
         data=data,
         metric_names=config.statistics,
@@ -555,6 +816,7 @@ def run(config_path: Path) -> str:
         seed=config.random_seed,
         multiplier=config.significance_multiplier,
         method=config.bootstrap_method,
+        network_bootstrap=network_bootstrap,
     )
     cycles = (
         find_cycles(data)
@@ -574,12 +836,20 @@ def _help_epilog() -> str:
     return f"""CSV schemas:
   ABFE: ligand,calculated,calculated_uncertainty,experimental,experimental_uncertainty
   RBFE: ligand_a,ligand_b,calculated,calculated_uncertainty,experimental,experimental_uncertainty
+  Network-parametric ABFE input_file: ligand_A,ligand_B,DDG_kJ_mol,DDG_uncertainty_kJ_mol
+  Network-parametric ABFE experimental_file: ligand,DG_exp_kJ_mol[,DG_exp_uncertainty_kJ_mol]
 
 Metrics:
 {metrics}
 
 RBFE cycle analysis enumerates all simple cycles; their number can grow rapidly
 for dense graphs.
+
+For ABFE, bootstrap_method: network_parametric reads an RBFE edge network from
+input_file and ligand experiments from experimental_file. The fixed weighted
+NumPy fit maps independent Gaussian edge draws to correlated ligand energies.
+An optional DG_exp_uncertainty_kJ_mol column supplies experimental one-sigma
+uncertainties. Omitted or zero values stay fixed. All inputs are in kJ/mol.
 """
 
 

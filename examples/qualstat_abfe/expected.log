@@ -4,6 +4,8 @@ Input: <ABSOLUTE_PATH_TO_ABFE_DATA>
 Energy unit: kJ/mol
 Records: 6
 Bootstrap rounds: 1000
+Bootstrap method: replacement
+Significance multiplier: 1.645
 Seed: 2026
 Uncertainty method: paired records sampled with replacement
 

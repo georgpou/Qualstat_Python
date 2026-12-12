@@ -33,6 +33,14 @@ class QualStatConfigTests(unittest.TestCase):
         write_text(path, yaml.safe_dump(document, sort_keys=False))
         return path
 
+    def write_config_text(
+        self, directory: Path, text: str, name: str = "settings.yaml"
+    ) -> Path:
+        """Write literal YAML so duplicate keys can be tested."""
+        path = directory / name
+        write_text(path, text)
+        return path
+
     def test_yaml_root_must_be_a_mapping(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.yaml"
@@ -149,6 +157,107 @@ class QualStatConfigTests(unittest.TestCase):
                     document["bootstrap_method"] = invalid
                     with self.assertRaisesRegex(ValueError, "bootstrap_method must be"):
                         self.qs.load_config(self.write_config(directory, document))
+
+    def test_network_parametric_requires_abfe_and_experimental_file_in_kj_per_mol(self):
+        """Accept only the ABFE network mode with a required kJ/mol input."""
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            document = self.base_document()
+            document["bootstrap_method"] = "network_parametric"
+            document["experimental_file"] = "experiment.csv"
+            config = self.qs.load_config(self.write_config(directory, document))
+            self.assertEqual(config.experimental_file, directory / "experiment.csv")
+
+            for change, message in (
+                ({"experimental_file": None}, "experimental_file must be a non-empty path"),
+                ({"experimental_file": "experiment.csv", "analysis_type": "rbfe"}, "network_parametric requires analysis_type: abfe"),
+                ({"experimental_file": "experiment.csv", "energy_unit": "kcal/mol"}, "network_parametric requires energy_unit: kJ/mol"),
+                ({"experimental_file": "experiment.csv", "energy_unit": "kJ/mol", "bootstrap_method": "parametric"}, "experimental_file is only valid with bootstrap_method: network_parametric"),
+            ):
+                with self.subTest(change=change):
+                    invalid = dict(document)
+                    invalid.update(change)
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.qs.load_config(self.write_config(directory, invalid, f"invalid_{len(list(directory.iterdir()))}.yaml"))
+
+    def test_network_parametric_requires_experimental_file_and_cannot_overwrite_its_input(self):
+        """Require the second input and protect every input path from output."""
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            document = self.base_document()
+            document["bootstrap_method"] = "network_parametric"
+            with self.assertRaisesRegex(ValueError, "missing required YAML setting: experimental_file"):
+                self.qs.load_config(self.write_config(directory, document))
+
+            document["experimental_file"] = "experiment.csv"
+            (directory / "experiment-alias.csv").symlink_to(directory / "experiment.csv")
+            for output in ("data.csv", "experiment.csv", "settings.yaml"):
+                with self.subTest(output=output):
+                    invalid = dict(document, output_file=output)
+                    with self.assertRaisesRegex(ValueError, "output_file must differ from all input files"):
+                        self.qs.load_config(self.write_config(directory, invalid))
+            alias_config = dict(document, output_file="experiment-alias.csv")
+            with self.assertRaisesRegex(ValueError, "output_file must differ from all input files"):
+                self.qs.load_config(self.write_config(directory, alias_config))
+
+    def test_omitted_optional_settings_keep_the_documented_defaults(self):
+        document = self.base_document()
+        document.pop("significance_multiplier")
+        with tempfile.TemporaryDirectory() as directory:
+            config = self.qs.load_config(self.write_config(Path(directory), document))
+
+        self.assertEqual(config.bootstrap_method, "replacement")
+        self.assertEqual(config.significance_multiplier, 1.645)
+
+    def test_unknown_and_duplicate_yaml_settings_are_rejected_with_line_numbers(self):
+        prefix = (
+            "input_file: data.csv\n"
+            "output_file: report.log\n"
+            "analysis_type: abfe\n"
+            "bootstrap_rounds: 10\n"
+        )
+        cases = (
+            (
+                "bootstrap_methd: parametric\nstatistics: {MAD: true}\n",
+                "unknown YAML setting: bootstrap_methd at line 5",
+            ),
+            (
+                "significane_multiplier: 1.96\nstatistics: {MAD: true}\n",
+                "unknown YAML setting: significane_multiplier at line 5",
+            ),
+            (
+                "bootstrap_method: parametric\nbootstrap_method: replacement\n"
+                "statistics: {MAD: true}\n",
+                "duplicate YAML setting: bootstrap_method at line 6",
+            ),
+            (
+                "statistics:\n  MAD: true\n  mad: false\n",
+                "duplicate statistic: mad at line 7",
+            ),
+            (
+                "statistics:\n  MAD: true\n  unknown_metric: false\n",
+                "unknown statistic: unknown_metric at line 7",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            for index, (text, message) in enumerate(cases):
+                with self.subTest(message=message):
+                    path = self.write_config_text(
+                        directory, prefix + text, f"invalid_{index}.yaml"
+                    )
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.qs.load_config(path)
+
+    def test_statistics_duplicate_yaml_keys_are_rejected_before_construction(self):
+        text = (
+            "input_file: data.csv\noutput_file: report.log\nanalysis_type: abfe\n"
+            "bootstrap_rounds: 10\nstatistics:\n  MAD: true\n  MAD: false\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_config_text(Path(directory), text)
+            with self.assertRaisesRegex(ValueError, "duplicate statistic: MAD at line 7"):
+                self.qs.load_config(path)
 
 
 if __name__ == "__main__":

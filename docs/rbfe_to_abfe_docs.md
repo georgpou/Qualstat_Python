@@ -32,7 +32,10 @@ imports are available; otherwise it uses the included NumPy
 weighted-least-squares implementation. Use `--backend cinnabar` or `--backend
 numpy` to require one implementation. An explicitly requested backend never
 silently falls back, and an installed-but-broken Cinnabar stack raises an
-error. The terminal summary identifies the estimator used. Both implement the
+error. Before accepting Cinnabar output, QualStat checks it against the stable
+NumPy fit for mean-centered energies and propagated uncertainties. A mismatch
+stops the analysis. `auto` falls back only when Cinnabar is unavailable.
+The terminal summary identifies the estimator used. Both implement the
 Gaussian maximum-likelihood model documented by
 [Cinnabar](https://cinnabar.openfree.energy/en/stable/concepts/estimators.html).
 
@@ -68,6 +71,10 @@ LIG3,-27.10
 
 Every network ligand must occur exactly once. Missing, extra, or duplicate
 ligands are rejected.
+
+Ligand identifiers are read as literal strings, so leading zeros and names such
+as `NA` are preserved exactly. QualStat rejects blank identifiers and preserves
+whitespace in nonblank names.
 
 All input and output energies are in kJ/mol.
 
@@ -128,12 +135,23 @@ Writing all edge equations as `d = A G + error`, the fit minimizes
 sum_i ((d_i - (A G)_i) / sigma_i)^2
 ```
 
-Thus smaller-uncertainty edges receive more weight. The information matrix is
-`A.T W A`, with `W_ii = 1 / sigma_i^2`. Because adding a constant to every
-ligand energy changes no relative difference, this matrix has one null mode.
-The NumPy estimator uses its Moore-Penrose inverse, which selects the zero-mean
-solution and supplies the fitted covariance. This reproduces Cinnabar's
-zero-centred MLE values and uncertainties for the tested networks.
+Thus smaller-uncertainty edges receive more weight. Adding a constant to every
+ligand energy changes no relative difference, so one ligand is temporarily
+anchored at zero. The NumPy estimator scales the edge equations by
+`min(sigma) / sigma`, solves the reduced system directly with SVD, then
+subtracts the mean to set the gauge. It rejects numerically rank-deficient fits
+and fits whose weighted reduced incidence matrix has condition number above
+`1e9`. This avoids losing weak edges through a pseudoinverse of the normal
+matrix.
+
+The same fit builds a linear map from edge differences to zero-mean ligand
+energies. Each output standard deviation is the norm of that ligand's row in
+the map after scaling each column by its edge uncertainty. This propagates the
+independent edge uncertainties without constructing an edge-by-edge
+covariance matrix. Cinnabar values are accepted only when mean-centered
+energies agree with NumPy within `1e-8` relative / `1e-7` kJ/mol absolute
+tolerance and uncertainties agree within `1e-7` relative tolerance (zero
+absolute tolerance).
 
 The script then applies
 
@@ -216,11 +234,22 @@ mean-aligned output, and both cycle tables.
 python -m unittest discover -s tests -v
 ```
 
+The lightweight Python environment skips the optional Cinnabar integration
+test when Cinnabar is absent. To require and check the explicit backend test,
+create and activate the supplied Conda environment, then run:
+
+```bash
+mamba env create -f environment.yml
+mamba activate qualstat
+python -m tests.require_cinnabar_integration
+python -m unittest discover -s tests -v
+```
+
 The tests cover sign conventions, analytical reconstruction cases, uncertainty
 scaling, arbitrary edge reversals, Cinnabar-reference output, cycle formulas,
-validation, and atomic file handling. The Conda CI job preflights Cinnabar and
-runs a backend-specific integration test, so it cannot pass by silently using
-NumPy instead.
+validation, and atomic file handling. CI runs the lightweight suite and a
+separate Conda suite. The Conda job first checks both Cinnabar imports and
+requires its explicit integration test to run exactly once without a skip.
 
 Further reading:
 

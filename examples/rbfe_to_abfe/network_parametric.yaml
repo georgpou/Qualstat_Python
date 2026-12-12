@@ -1,0 +1,19 @@
+# Use the original relative network and experimental values in this directory.
+input_file: network.csv
+experimental_file: experimental.csv
+output_file: network_parametric.log
+
+analysis_type: abfe
+energy_unit: kJ/mol
+
+bootstrap_rounds: 1000
+bootstrap_method: network_parametric
+random_seed: 2026
+significance_multiplier: 1.645
+
+statistics:
+  MAD: true
+  RMSD: true
+  MSD: true
+
+cycle_analysis: false

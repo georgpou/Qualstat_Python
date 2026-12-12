@@ -23,6 +23,13 @@ NETWORK_COLUMNS = {
 }
 EXPERIMENTAL_COLUMNS = {"ligand", "DG_exp_kJ_mol"}
 KCAL_TO_KJ = 4.184
+# Direct weighted fits remain reliable for substantially larger condition
+# numbers than normal-equation pseudoinverses. Beyond this limit, reject the
+# result instead of returning values dominated by floating-point noise.
+MAX_WEIGHTED_CONDITION_NUMBER = 1.0e9
+CINNABAR_ENERGY_RTOL = 1.0e-8
+CINNABAR_ENERGY_ATOL_KJ_MOL = 1.0e-7
+CINNABAR_UNCERTAINTY_RTOL = 1.0e-7
 CYCLE_COLUMNS = [
     "source",
     "cycle",
@@ -172,27 +179,90 @@ def _build_femap(network: pd.DataFrame):
     return femap
 
 
-def _fit_network_numpy(network: pd.DataFrame) -> pd.DataFrame:
-    """Fit zero-mean ligand energies by Gaussian weighted least squares."""
+def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
+    """Map edge differences to zero-mean energies using a stable weighted fit.
+
+    One ligand is fixed temporarily at zero to remove the additive null mode.
+    The weighted reduced incidence matrix is solved directly by SVD, rather
+    than forming normal equations whose condition number is squared. The
+    returned operator maps the unweighted edge values directly to
+    mean-centered ligand energies and has shape ``(n_ligands, n_edges)``.
+    """
     ligands = _network_ligands(network)
     ligand_index = {ligand: index for index, ligand in enumerate(ligands)}
-    design = np.zeros((len(network), len(ligands)), dtype=float)
+    # Anchor the first (deterministically ordered) ligand and omit its column.
+    design = np.zeros((len(network), len(ligands) - 1), dtype=float)
     for row_index, row in enumerate(network.itertuples(index=False)):
-        design[row_index, ligand_index[row.ligand_A]] = -1.0
-        design[row_index, ligand_index[row.ligand_B]] = 1.0
+        index_a = ligand_index[row.ligand_A]
+        index_b = ligand_index[row.ligand_B]
+        if index_a:
+            design[row_index, index_a - 1] = -1.0
+        if index_b:
+            design[row_index, index_b - 1] = 1.0
 
+    uncertainties = network["DDG_uncertainty_kJ_mol"].to_numpy(dtype=float)
+    # Only uncertainty ratios affect a weighted fit. Scaling every whitened
+    # row by the same factor avoids overflow for uniformly tiny uncertainties.
+    relative_weights = uncertainties.min() / uncertainties
+    if not np.isfinite(relative_weights).all() or np.any(relative_weights == 0.0):
+        raise ValueError(
+            "The weighted RBFE fit is numerically unresolved: uncertainty "
+            "ratios exceed float64 precision"
+        )
+    weighted_design = design * relative_weights[:, None]
+
+    # Direct SVD reveals numerical rank and conditioning before constructing
+    # the edge-to-energy operator. A connected graph has n_ligands - 1
+    # independent columns after anchoring one ligand.
+    left_vectors, singular_values, right_vectors = np.linalg.svd(
+        weighted_design, full_matrices=False
+    )
+    if not np.isfinite(singular_values).all() or singular_values.size == 0:
+        raise ValueError("The weighted RBFE fit is numerically unresolved")
+    rank_tolerance = (
+        np.finfo(float).eps
+        * max(weighted_design.shape)
+        * singular_values[0]
+    )
+    if singular_values[-1] <= rank_tolerance:
+        raise ValueError(
+            "The weighted RBFE fit is numerically unresolved: reduced "
+            "incidence matrix is rank deficient"
+        )
+    condition_number = singular_values[0] / singular_values[-1]
+    if condition_number > MAX_WEIGHTED_CONDITION_NUMBER:
+        raise ValueError(
+            "The weighted RBFE fit is numerically unsafe: reduced incidence "
+            f"condition number {condition_number:.3g} exceeds "
+            f"{MAX_WEIGHTED_CONDITION_NUMBER:.3g}"
+        )
+
+    # x = V S^-1 U.T diag(relative_weights) d is the anchored fit. Add the
+    # anchor row, then subtract each column mean to set the gauge without
+    # constructing an edge-by-edge matrix.
+    anchored_operator = (
+        right_vectors.T / singular_values
+    ) @ (left_vectors.T * relative_weights[None, :])
+    operator = np.vstack((np.zeros((1, len(network))), anchored_operator))
+    operator -= operator.mean(axis=0, keepdims=True)
+    if not np.isfinite(operator).all():
+        raise ValueError("The weighted RBFE fit is numerically unresolved")
+    return ligands, operator
+
+
+def _fit_network_numpy(network: pd.DataFrame) -> pd.DataFrame:
+    """Fit zero-mean ligand energies and uncertainties by weighted least squares."""
+    ligands, operator = _energy_operator(network)
     differences = network["DDG_kJ_mol"].to_numpy(dtype=float)
     uncertainties = network["DDG_uncertainty_kJ_mol"].to_numpy(dtype=float)
-    weights = 1.0 / uncertainties**2
-    information = design.T @ (weights[:, None] * design)
-    rhs = design.T @ (weights * differences)
-
-    # A connected difference network has one null mode: adding the same
-    # constant to every ligand. The Moore-Penrose inverse fixes the zero-mean
-    # gauge and gives the covariance in that same gauge.
-    covariance = np.linalg.pinv(information, hermitian=True)
-    energies = covariance @ rhs
-    fitted_uncertainties = np.sqrt(np.maximum(np.diag(covariance), 0.0))
+    energies = operator @ differences
+    # Propagate the independent edge uncertainties through the same linear
+    # map. hypot accumulation avoids squaring large but finite uncertainties.
+    fitted_uncertainties = np.hypot.reduce(
+        operator * uncertainties[None, :], axis=1
+    )
+    if not np.isfinite(energies).all() or not np.isfinite(fitted_uncertainties).all():
+        raise ValueError("The weighted RBFE fit produced non-finite results")
     return pd.DataFrame(
         {
             "ligand": ligands,
@@ -216,6 +286,59 @@ def _fit_network_cinnabar(network: pd.DataFrame) -> pd.DataFrame:
         calculated["uncertainty (kcal/mol)"] * KCAL_TO_KJ
     )
     return calculated
+
+
+def _check_cinnabar_fit(
+    calculated: pd.DataFrame, stable_fit: pd.DataFrame
+) -> None:
+    """Reject Cinnabar results that disagree with the stable weighted fit.
+
+    Cinnabar's reported zero-mean gauge can differ by a common offset, so
+    energies are centered before comparing. The tolerances are intentionally
+    tight for the shared float64, kJ/mol calculation; uncertainties must agree
+    as well because a plausible mean with a lost covariance is still unsafe.
+    """
+    if calculated["ligand"].duplicated().any():
+        raise ValueError("Cinnabar returned duplicate ligand estimates")
+    reference = stable_fit.set_index("ligand")
+    observed = calculated.set_index("ligand")
+    if set(reference.index) != set(observed.index):
+        raise ValueError("Cinnabar returned an incomplete ligand fit")
+    observed = observed.loc[reference.index]
+
+    reference_energy = reference["DG_calc_kJ_mol"].to_numpy(dtype=float).copy()
+    observed_energy = observed["DG_calc_kJ_mol"].to_numpy(dtype=float).copy()
+    reference_energy -= reference_energy.mean()
+    observed_energy -= observed_energy.mean()
+    if not np.isfinite(observed_energy).all() or not np.allclose(
+        observed_energy,
+        reference_energy,
+        rtol=CINNABAR_ENERGY_RTOL,
+        atol=CINNABAR_ENERGY_ATOL_KJ_MOL,
+    ):
+        raise ValueError(
+            "Cinnabar fit is numerically unresolved or disagrees with the "
+            "stable weighted fit (mean-centered energies exceed the "
+            f"{CINNABAR_ENERGY_ATOL_KJ_MOL:.0e} kJ/mol absolute tolerance)"
+        )
+
+    reference_uncertainty = reference[
+        "DG_calc_uncertainty_kJ_mol"
+    ].to_numpy(dtype=float)
+    observed_uncertainty = observed[
+        "DG_calc_uncertainty_kJ_mol"
+    ].to_numpy(dtype=float)
+    if not np.isfinite(observed_uncertainty).all() or not np.allclose(
+        observed_uncertainty,
+        reference_uncertainty,
+        rtol=CINNABAR_UNCERTAINTY_RTOL,
+        atol=0.0,
+    ):
+        raise ValueError(
+            "Cinnabar fit is numerically unresolved or disagrees with the "
+            "stable weighted fit (edge-propagated uncertainties exceed the "
+            f"{CINNABAR_UNCERTAINTY_RTOL:.0e} relative tolerance)"
+        )
 
 
 def _canonical_cycle(nodes: Sequence[object]) -> tuple[object, ...]:
@@ -357,19 +480,25 @@ def analyze(
     if backend not in {"auto", "numpy", "cinnabar"}:
         raise ValueError("backend must be 'auto', 'numpy', or 'cinnabar'")
 
+    # Keep one stable reference fit for every backend. Besides providing the
+    # NumPy result, it detects Cinnabar outputs that lose a weak but resolvable
+    # edge or report an inconsistent covariance.
+    stable_fit = _fit_network_numpy(network)
     if backend == "numpy":
-        calculated = _fit_network_numpy(network)
+        calculated = stable_fit
         estimator = "NumPy weighted least squares"
     elif backend == "cinnabar":
         calculated = _fit_network_cinnabar(network)
+        _check_cinnabar_fit(calculated, stable_fit)
         estimator = "OpenFreeEnergy Cinnabar"
     else:
         try:
             calculated = _fit_network_cinnabar(network)
         except CinnabarUnavailableError:
-            calculated = _fit_network_numpy(network)
+            calculated = stable_fit
             estimator = "NumPy weighted least squares"
         else:
+            _check_cinnabar_fit(calculated, stable_fit)
             estimator = "OpenFreeEnergy Cinnabar"
 
     # Join by ligand name, then fit the single undetermined additive constant.
@@ -432,6 +561,23 @@ def _validate_output_paths(inputs: Sequence[Path], outputs: Sequence[Path]) -> N
         raise ValueError("Output files must differ from both input CSV files")
 
 
+def read_inputs(
+    network_path: Path, experimental_path: Path
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read both CSVs while preserving ligand identifiers exactly as written."""
+    network = pd.read_csv(
+        network_path,
+        dtype={"ligand_A": str, "ligand_B": str},
+        keep_default_na=False,
+    )
+    experimental = pd.read_csv(
+        experimental_path,
+        dtype={"ligand": str},
+        keep_default_na=False,
+    )
+    return network, experimental
+
+
 def main() -> None:
     """Read CSV inputs, run the analysis, and write the requested CSV files."""
     parser = argparse.ArgumentParser(
@@ -467,8 +613,7 @@ def main() -> None:
         _validate_output_paths(
             (args.network_csv, args.experimental_csv), requested_paths
         )
-        network = pd.read_csv(args.network_csv)
-        experimental = pd.read_csv(args.experimental_csv)
+        network, experimental = read_inputs(args.network_csv, args.experimental_csv)
         result = analyze(network, experimental, backend=args.backend)
         outputs = [(result, args.output)]
 

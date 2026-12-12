@@ -124,34 +124,41 @@ CSV rows with replacement, or `bootstrap_method: parametric` to keep every row
 and draw independent calculated and experimental values from normal
 distributions centered on their reported energies, using their respective
 uncertainties as standard deviations. A zero uncertainty leaves that value
-fixed. `Bootstrap SD` is the sample standard deviation of the metric across
+fixed. For network-based ABFE statistics, `network_parametric` fits the
+original RBFE edge network, draws independent edge errors, and applies a fixed
+weighted-fit operator to preserve the fitted ligand covariance. It requires a
+separate `experimental_file` and `energy_unit: kJ/mol`. Its optional
+`DG_exp_uncertainty_kJ_mol` column is matched by literal ligand ID. Each
+experimental value is drawn once per round and used for both alignment and
+scoring. `Bootstrap SD` is the sample standard deviation of the metric across
 valid rounds. See [QualStat documentation](docs/qualstat_docs.md#bootstrap-sampling)
-for the sampling details.
+for the sampling details and input schemas.
 
 `scripts/qualstat.py` handles configuration, input, resampling, and reports.
 `scripts/qualstat_metrics.py` defines each metric in its own small function.
 Run the entry point with `python scripts/qualstat.py <settings.yaml>`.
 
-## Recommended RBFE metrics
+## Metric recommendations
 
-The default RBFE template enables the four metrics commonly used by this
-project:
+For direct ABFE comparisons, use `MAD` and `RMSD` for error magnitude, `MSD`
+for signed bias, and `R` and `rho` for linear and rank association.
 
-- `MAD` — mean absolute error;
-- `RMSD` — root mean square error;
-- `taurx` — legacy sign agreement after excluding values that are not
-  significant relative to their uncertainties;
-- `r22` — legacy origin-symmetric signed squared Pearson statistic.
+For raw directed RBFE edges, use the default set `MAD`, `RMSD`, `taurx`, and
+`r22`. The first two measure errors and are orientation-invariant. `taurx` is
+the legacy sign-agreement score restricted by uncertainty. `r22` is the legacy
+signed squared Pearson statistic calculated after adding sign-negated edges.
+Ordinary `R`, `rho`, and `tau` depend on the arbitrary direction assigned to
+edges and should not be reported for raw edge sets. `rho2` is an optional
+orientation-invariant custom Spearman extension. It retains sign information
+by adding the sign-negated copy of every edge. State its definition when
+reporting it.
 
-Ordinary Pearson `R`, Spearman `rho`, and legacy `tau` depend on the arbitrary
-direction assigned to individual RBFE edges. They should not be reported for
-raw RBFE edge sets.
-
-`rho2` is an optional, orientation-independent extension. It computes standard
-Spearman correlation after adding the sign-negated copy of every edge. This
-makes it invariant to reversing any individual transformation while retaining
-sign information. It is a custom project metric, not a standard named
-statistic; report its definition whenever it is used.
+For ligand energies reconstructed from RBFE, use `rho` for ranking and `R` for
+linear association. Mean alignment constrains `MSD` to zero, so it cannot validate
+the absolute energy offset. Use `MAD` and `RMSD` to summarize errors after
+alignment. For bootstrap errors propagated from the RBFE edges, use
+`network_parametric` so the fit-induced correlations between ligand values are
+preserved. See [RBFE network bootstrap details](docs/qualstat_docs.md#fit-an-rbfe-network-for-abfe-statistics).
 
 ## Documentation, examples, and tests
 
@@ -169,3 +176,16 @@ The tests verify formulas, orientation behavior, replacement sampling,
 input validation, network reconstruction, cycle closure, CLI behavior, and the
 committed examples. They do not establish physical convergence of a molecular
 simulation.
+
+The lightweight Python environment skips the optional Cinnabar integration
+test when Cinnabar is absent. To require that backend locally, create and
+activate the supplied Conda environment, then run:
+
+```bash
+python -m tests.require_cinnabar_integration
+python -m unittest discover -s tests -v
+```
+
+CI runs both environments on pull requests and on pushes to `main`. The
+Conda job fails if either backend dependency is unavailable or the explicit
+Cinnabar integration test is skipped.
