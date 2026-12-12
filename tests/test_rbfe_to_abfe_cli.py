@@ -87,6 +87,41 @@ class RbfeToAbfeCliTests(unittest.TestCase):
             self.assertIn("Estimator: NumPy weighted least squares", completed.stdout)
             self.assertTrue(output.exists())
 
+    def test_equal_edge_weights_option_reports_its_estimator(self):
+        """--edge-weights equal runs and names the equal-weight estimator."""
+        with tempfile.TemporaryDirectory() as directory:
+            completed, output = self.run_cli(
+                Path(directory), "--edge-weights", "equal"
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn(
+                "Estimator: NumPy least squares (equal edge weights)", completed.stdout
+            )
+            # Default rows: A->B = 2, B->C = -3, C->A = 1.5, closure 0.5. Equal
+            # weights move each edge by -0.5/3, so fitted B - A = 2 - 1/6.
+            result = pd.read_csv(output).set_index("ligand")["DG_calc_kJ_mol"]
+            self.assertAlmostEqual(result["B"] - result["A"], 2.0 - 1.0 / 6.0, places=5)
+
+    def test_invalid_edge_weights_and_cinnabar_equal_fail_with_cli_hints(self):
+        """An unknown mode and cinnabar + equal exit with code 2."""
+        with tempfile.TemporaryDirectory() as directory:
+            completed, output = self.run_cli(
+                Path(directory), "--edge-weights", "variance"
+            )
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("invalid choice: 'variance'", completed.stderr)
+            self.assertFalse(output.exists())
+
+            completed, output = self.run_cli(
+                Path(directory), "--backend", "cinnabar", "--edge-weights", "equal"
+            )
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("Cinnabar supports only uncertainty weighting", completed.stderr)
+            self.assertIn("--backend numpy or --backend auto", completed.stderr)
+            self.assertNotIn("backend='numpy'", completed.stderr)
+            self.assertFalse(output.exists())
+
     def test_cinnabar_mismatch_prints_one_warning_line_and_uses_numpy(self):
         """A Cinnabar mismatch under auto prints one Warning: line and reports NumPy."""
         # Run main() in-process with a Cinnabar fit that is off by 1e-3 kJ/mol

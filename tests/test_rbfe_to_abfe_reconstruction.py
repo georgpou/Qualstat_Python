@@ -570,5 +570,208 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
                 self.assert_fit_matches_edges(network, exact)
 
 
+class EdgeWeightsTests(unittest.TestCase):
+    """Tests for the ``edge_weights`` option of ``analyze``.
+
+    The triangle A->B = 1, B->C = 1, A->C = 3 has closure error 1. The
+    numbers are the worked example in docs/rbfe_to_abfe_docs.md. With equal
+    weights ordinary least squares moves every edge by 1/3. With SDs
+    0.1 / 0.1 / 1 the weighted fit moves each edge in proportion to its
+    variance: A->B and B->C by 0.01/1.02, A->C by 1/1.02.
+    """
+
+    TRIANGLE = (("A", "B", 1.0), ("B", "C", 1.0), ("A", "C", 3.0))
+    EXPERIMENTAL = pd.DataFrame(
+        [["A", 0.0], ["B", 1.0], ["C", 3.0]], columns=["ligand", "DG_exp_kJ_mol"]
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rbfe = load_script_module("rbfe_to_abfe.py", "rbfe_to_abfe_edge_weights_test")
+
+    def triangle(self, sds, order=(0, 1, 2)):
+        """Return the triangle with per-edge ``sds`` and rows in ``order``."""
+        rows = [self.TRIANGLE[index] + (sds[index],) for index in order]
+        return pd.DataFrame(
+            rows,
+            columns=["ligand_A", "ligand_B", "DDG_kJ_mol", "DDG_uncertainty_kJ_mol"],
+        )
+
+    def fitted_edges(self, result):
+        """Return fitted A->B, B->C and A->C differences from an analyze result."""
+        energy = result.set_index("ligand")["DG_calc_kJ_mol"]
+        return (
+            energy["B"] - energy["A"],
+            energy["C"] - energy["B"],
+            energy["C"] - energy["A"],
+        )
+
+    def test_triangle_fit_for_both_modes_in_every_row_order(self):
+        """equal splits the closure evenly; uncertainty follows the edge variances."""
+        cases = (
+            # (edge_weights, SDs, expected A->B, B->C, A->C)
+            ("equal", (0.1, 0.1, 1.0), (4.0 / 3.0, 4.0 / 3.0, 8.0 / 3.0)),
+            ("equal", (0.5, 0.5, 0.5), (4.0 / 3.0, 4.0 / 3.0, 8.0 / 3.0)),
+            (
+                "uncertainty",
+                (0.1, 0.1, 1.0),
+                (1.0 + 0.01 / 1.02, 1.0 + 0.01 / 1.02, 3.0 - 1.0 / 1.02),
+            ),
+            ("uncertainty", (0.5, 0.5, 0.5), (4.0 / 3.0, 4.0 / 3.0, 8.0 / 3.0)),
+        )
+        for edge_weights, sds, expected in cases:
+            for order in itertools.permutations(range(3)):
+                with self.subTest(edge_weights=edge_weights, sds=sds, order=order):
+                    result = self.rbfe.analyze(
+                        self.triangle(sds, order),
+                        self.EXPERIMENTAL,
+                        backend="numpy",
+                        edge_weights=edge_weights,
+                    )
+                    np.testing.assert_allclose(
+                        self.fitted_edges(result), expected, rtol=0.0, atol=1.0e-12
+                    )
+
+    def test_equal_energies_ignore_a_common_sd_scale(self):
+        """Scaling every SD keeps equal-weight energies and scales uncertainties."""
+        sds = (0.1, 0.2, 0.3)
+        base = self.rbfe.analyze(
+            self.triangle(sds), self.EXPERIMENTAL, backend="numpy", edge_weights="equal"
+        )
+        scaled = self.rbfe.analyze(
+            self.triangle(tuple(7.0 * sd for sd in sds)),
+            self.EXPERIMENTAL,
+            backend="numpy",
+            edge_weights="equal",
+        )
+        np.testing.assert_allclose(
+            scaled["DG_calc_kJ_mol"], base["DG_calc_kJ_mol"], rtol=0.0, atol=1.0e-12
+        )
+        np.testing.assert_allclose(
+            scaled["DG_calc_uncertainty_kJ_mol"],
+            7.0 * base["DG_calc_uncertainty_kJ_mol"],
+            rtol=1.0e-12,
+        )
+
+    def test_equal_weights_ignore_unequal_sds_for_energies(self):
+        """Under equal weights, very different SDs give the same energies."""
+        results = [
+            self.rbfe.analyze(
+                self.triangle(sds), self.EXPERIMENTAL, backend="numpy", edge_weights="equal"
+            )["DG_calc_kJ_mol"]
+            for sds in ((0.1, 0.1, 1.0), (1.0, 0.01, 0.3))
+        ]
+        np.testing.assert_allclose(results[0], results[1], rtol=0.0, atol=1.0e-12)
+
+    def test_equal_uncertainties_match_the_ols_operator_rows(self):
+        """Propagated SDs equal the hand-derived OLS triangle formula.
+
+        For a triangle, the centered OLS energies are
+        G_A = -(d_AB + d_AC) / 3, G_B = (d_AB - d_BC) / 3 and
+        G_C = (d_AC + d_BC) / 3, so for example
+        sigma_A = sqrt(s_AB^2 + s_AC^2) / 3.
+        """
+        s_ab, s_bc, s_ac = 0.1, 0.2, 0.3
+        result = self.rbfe.analyze(
+            self.triangle((s_ab, s_bc, s_ac)),
+            self.EXPERIMENTAL,
+            backend="numpy",
+            edge_weights="equal",
+        ).set_index("ligand")["DG_calc_uncertainty_kJ_mol"]
+        expected = {
+            "A": math.hypot(s_ab, s_ac) / 3.0,
+            "B": math.hypot(s_ab, s_bc) / 3.0,
+            "C": math.hypot(s_ac, s_bc) / 3.0,
+        }
+        for ligand, value in expected.items():
+            with self.subTest(ligand=ligand):
+                self.assertAlmostEqual(result[ligand], value, places=12)
+
+    def test_default_edge_weights_is_uncertainty(self):
+        """Omitting edge_weights gives exactly the uncertainty-weighted result."""
+        network = self.triangle((0.1, 0.1, 1.0))
+        default = self.rbfe.analyze(network, self.EXPERIMENTAL, backend="numpy")
+        explicit = self.rbfe.analyze(
+            network, self.EXPERIMENTAL, backend="numpy", edge_weights="uncertainty"
+        )
+        pd.testing.assert_frame_equal(default, explicit, check_exact=True)
+        self.assertEqual(default.attrs["edge_weights"], "uncertainty")
+        self.assertEqual(default.attrs["estimator"], "NumPy weighted least squares")
+
+    def test_auto_with_equal_never_calls_cinnabar(self):
+        """auto + equal uses the NumPy fit without touching the Cinnabar boundary."""
+        cinnabar = mock.Mock(side_effect=AssertionError("Cinnabar must not be called"))
+        with mock.patch.object(self.rbfe, "_fit_network_cinnabar", cinnabar), \
+                warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = self.rbfe.analyze(
+                self.triangle((0.1, 0.1, 1.0)),
+                self.EXPERIMENTAL,
+                backend="auto",
+                edge_weights="equal",
+            )
+        cinnabar.assert_not_called()
+        self.assertEqual(
+            result.attrs["estimator"], "NumPy least squares (equal edge weights)"
+        )
+        self.assertEqual(result.attrs["edge_weights"], "equal")
+        np.testing.assert_allclose(
+            self.fitted_edges(result), (4.0 / 3.0, 4.0 / 3.0, 8.0 / 3.0), atol=1.0e-12
+        )
+
+    def test_cinnabar_with_equal_is_rejected_with_api_hint(self):
+        """cinnabar + equal raises and names the Python backend alternatives."""
+        cinnabar = mock.Mock(side_effect=AssertionError("Cinnabar must not be called"))
+        with mock.patch.object(self.rbfe, "_fit_network_cinnabar", cinnabar):
+            with self.assertRaisesRegex(
+                ValueError, "Cinnabar supports only uncertainty weighting.*backend='numpy'"
+            ) as caught:
+                self.rbfe.analyze(
+                    self.triangle((0.1, 0.1, 1.0)),
+                    self.EXPERIMENTAL,
+                    backend="cinnabar",
+                    edge_weights="equal",
+                )
+        self.assertNotIn("--backend", str(caught.exception))
+        cinnabar.assert_not_called()
+
+    def test_equal_roundoff_check_uses_the_largest_edge_sd(self):
+        """Under equal weights the bootstrap noise scale is the largest edge SD.
+
+        The triangle closes exactly, so only the bootstrap term of the
+        roundoff estimate is nonzero. Equal weights do not shrink the loose
+        edge, so its draws (SD 1e10 kJ/mol) give an estimate of about
+        3.9e-6 kJ/mol, above the 1e-6 limit; SD 1e9 gives about 3.9e-7.
+        Using the smallest SD (1 kJ/mol) would accept both. The uncertainty
+        mode down-weights the loose edge and accepts both.
+        """
+        for loose_sd, rejected in ((1.0e9, False), (1.0e10, True)):
+            network = pd.DataFrame(
+                [["A", "B", 1.0, 1.0], ["B", "C", 1.0, 1.0], ["A", "C", 2.0, loose_sd]],
+                columns=["ligand_A", "ligand_B", "DDG_kJ_mol", "DDG_uncertainty_kJ_mol"],
+            )
+            with self.subTest(loose_sd=loose_sd):
+                self.rbfe._energy_operator(network, "uncertainty")
+                if rejected:
+                    with self.assertRaisesRegex(
+                        ValueError, "numerically unsafe: .*large edge uncertainties"
+                    ):
+                        self.rbfe._energy_operator(network, "equal")
+                else:
+                    self.rbfe._energy_operator(network, "equal")
+
+    def test_unknown_edge_weights_is_rejected(self):
+        """Only the two documented modes are accepted."""
+        for invalid in ("Equal", "inverse_variance", None):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "edge_weights must be"):
+                    self.rbfe.analyze(
+                        self.triangle((0.1, 0.1, 1.0)),
+                        self.EXPERIMENTAL,
+                        backend="numpy",
+                        edge_weights=invalid,
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

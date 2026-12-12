@@ -182,6 +182,50 @@ class QualStatConfigTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, message):
                         self.qs.load_config(self.write_config(directory, invalid, f"invalid_{len(list(directory.iterdir()))}.yaml"))
 
+    def test_edge_weights_is_validated_and_only_valid_for_network_parametric(self):
+        """edge_weights defaults to uncertainty and belongs to network_parametric only."""
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            document = self.base_document()
+            document["bootstrap_method"] = "network_parametric"
+            document["experimental_file"] = "experiment.csv"
+            config = self.qs.load_config(self.write_config(directory, document))
+            self.assertEqual(config.edge_weights, "uncertainty")
+            for value in ("uncertainty", "equal"):
+                with self.subTest(value=value):
+                    config = self.qs.load_config(
+                        self.write_config(directory, dict(document, edge_weights=value))
+                    )
+                    self.assertEqual(config.edge_weights, value)
+            for invalid in ("Equal", "variance", 1, True, None):
+                with self.subTest(invalid=invalid):
+                    with self.assertRaisesRegex(
+                        ValueError, "edge_weights must be 'uncertainty' or 'equal'"
+                    ):
+                        self.qs.load_config(
+                            self.write_config(directory, dict(document, edge_weights=invalid))
+                        )
+
+            # Direct ABFE/RBFE bootstraps fit no network, so the key is rejected.
+            for method in ("replacement", "parametric"):
+                for value in ("uncertainty", "equal"):
+                    with self.subTest(method=method, value=value):
+                        invalid = self.base_document()
+                        invalid.update(bootstrap_method=method, edge_weights=value)
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            "edge_weights is only valid with bootstrap_method: network_parametric",
+                        ):
+                            self.qs.load_config(self.write_config(directory, invalid))
+
+    def test_template_documents_edge_weights(self):
+        """The template shows the commented key next to experimental_file."""
+        template = self.qs.TEMPLATE_TEXT
+        self.assertIn("# edge_weights: uncertainty", template)
+        self.assertLess(
+            template.index("# experimental_file:"), template.index("# edge_weights:")
+        )
+
     def test_network_parametric_requires_experimental_file_and_cannot_overwrite_its_input(self):
         """Require the second input and protect every input path from output."""
         with tempfile.TemporaryDirectory() as directory:

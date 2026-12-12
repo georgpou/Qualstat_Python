@@ -32,6 +32,7 @@ _CONFIG_KEYS = frozenset(
     {
         "input_file",
         "experimental_file",
+        "edge_weights",
         "output_file",
         "analysis_type",
         "energy_unit",
@@ -85,6 +86,9 @@ bootstrap_method: replacement
 # network_parametric only: experimental values used to align the fitted network.
 # Experimental uncertainty is optional in that CSV (DG_exp_uncertainty_kJ_mol).
 # experimental_file: experimental.csv
+# network_parametric only: uncertainty (default, 1/SD^2 weights as in Cinnabar)
+# or equal (every RBFE edge weighted the same, as in FEP+ cycle closure).
+# edge_weights: uncertainty
 
 # Integer seed for reproducible results, or null for a random seed.
 random_seed: 2026
@@ -138,6 +142,8 @@ class Config:
     cycle_analysis: bool
     bootstrap_method: str = "replacement"
     experimental_file: Path | None = None
+    # Network fit weighting for network_parametric: "uncertainty" or "equal".
+    edge_weights: str = "uncertainty"
 
 
 @dataclass(frozen=True)
@@ -258,6 +264,15 @@ def load_config(path: Path) -> Config:
         raise ValueError(
             "experimental_file is only valid with bootstrap_method: network_parametric"
         )
+    # Edge weighting only matters when an RBFE network is fitted, so reject
+    # the key for direct ABFE/RBFE bootstraps, like experimental_file.
+    edge_weights = document.get("edge_weights", "uncertainty")
+    if bootstrap_method != "network_parametric" and "edge_weights" in document:
+        raise ValueError(
+            "edge_weights is only valid with bootstrap_method: network_parametric"
+        )
+    if type(edge_weights) is not str or edge_weights not in rbfe_to_abfe.EDGE_WEIGHT_MODES:
+        raise ValueError("edge_weights must be 'uncertainty' or 'equal'")
 
     raw_statistics = _required(document, "statistics")
     if not isinstance(raw_statistics, dict):
@@ -324,6 +339,7 @@ def load_config(path: Path) -> Config:
         cycle_analysis=cycle_analysis,
         bootstrap_method=bootstrap_method,
         experimental_file=experimental_file,
+        edge_weights=edge_weights,
     )
 
 
@@ -417,7 +433,12 @@ def read_dataset(config: Config) -> Dataset:
 
 
 def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
-    """Fit the original RBFE network and align its energies to experimental means."""
+    """Fit the original RBFE network and align its energies to experimental means.
+
+    ``config.edge_weights`` selects the fit (``uncertainty`` or ``equal``).
+    The same operator gives the point estimates and is reused for every
+    bootstrap draw, so both always use the same weighting.
+    """
     if config.experimental_file is None:
         raise ValueError("experimental_file is required for network_parametric")
 
@@ -427,7 +448,7 @@ def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
     rbfe_to_abfe._validate_inputs(network, experimental)
     rbfe_to_abfe._check_connected(network)
 
-    ligands, operator = rbfe_to_abfe._energy_operator(network)
+    ligands, operator = rbfe_to_abfe._energy_operator(network, config.edge_weights)
     edge_values = pd.to_numeric(network["DDG_kJ_mol"], errors="coerce").to_numpy(
         dtype=float
     )
@@ -738,13 +759,21 @@ def render_report(
         f"Seed: {seed}",
     ]
     if config.bootstrap_method == "network_parametric":
+        # Name the fit as it is: the default text is unchanged, and "equal"
+        # says so instead of calling an unweighted fit "weighted".
+        fit_name = (
+            "equal-weight NumPy fit"
+            if config.edge_weights == "equal"
+            else "weighted NumPy fit"
+        )
         lines.extend(
             [
-                "Point estimates: weighted NumPy fit of the original RBFE network, "
+                f"Point estimates: {fit_name} of the original RBFE network, "
                 "mean-aligned to the original experimental values",
                 f"Experimental input: {config.experimental_file}",
+                f"Edge weights: {config.edge_weights}",
                 "Uncertainty method: independent Gaussian draws per RBFE edge, "
-                "fixed weighted NumPy fit, and one experimental draw per ligand "
+                f"fixed {fit_name}, and one experimental draw per ligand "
                 "used for both alignment and scoring",
                 "Assumption: RBFE edge errors are independent. Experimental "
                 "uncertainties are independent across ligands",
@@ -848,10 +877,13 @@ RBFE cycle analysis enumerates all simple cycles; their number can grow rapidly
 for dense graphs.
 
 For ABFE, bootstrap_method: network_parametric reads an RBFE edge network from
-input_file and ligand experiments from experimental_file. The fixed weighted
-NumPy fit maps independent Gaussian edge draws to correlated ligand energies.
+input_file and ligand experiments from experimental_file. The fixed NumPy
+network fit (weighting set by edge_weights) maps independent Gaussian edge
+draws to correlated ligand energies.
 An optional DG_exp_uncertainty_kJ_mol column supplies experimental one-sigma
 uncertainties. Omitted or zero values stay fixed. All inputs are in kJ/mol.
+The optional edge_weights setting selects uncertainty (default, 1/SD^2
+weights) or equal (every edge weighted the same, as in FEP+ cycle closure).
 """
 
 

@@ -33,6 +33,11 @@ MAX_WEIGHTED_CONDITION_NUMBER = 1.0e9
 # precisely weighted cycles. 1e-6 kJ/mol matches the six decimals written to
 # the output CSVs. See _energy_operator for the estimate and its limits.
 MAX_FIT_ROUNDOFF_KJ_MOL = 1.0e-6
+# Edge weighting modes for the network fit. "uncertainty" (the default) weights
+# each edge by 1/SD^2, which is Cinnabar's maximum-likelihood estimator.
+# "equal" gives every edge the same weight (ordinary least squares), which is
+# how FEP+ cycle closure spreads closure error. Only NumPy fits "equal".
+EDGE_WEIGHT_MODES = ("uncertainty", "equal")
 CINNABAR_ENERGY_RTOL = 1.0e-8
 CINNABAR_ENERGY_ATOL_KJ_MOL = 1.0e-7
 CINNABAR_UNCERTAINTY_RTOL = 1.0e-7
@@ -197,8 +202,16 @@ def _build_femap(network: pd.DataFrame):
     return femap
 
 
-def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
+def _energy_operator(
+    network: pd.DataFrame, edge_weights: str = "uncertainty"
+) -> tuple[list[object], np.ndarray]:
     """Map edge differences to zero-mean energies using a stable weighted fit.
+
+    ``edge_weights`` selects the objective. ``uncertainty`` minimises
+    sum(((d - A G)_i / sigma_i)^2) with the supplied edge SDs sigma_i.
+    ``equal`` minimises sum((d - A G)_i^2), so every edge has weight one and
+    the SDs do not change the energies. Both modes use the same solve and
+    the same stability checks.
 
     One ligand is fixed temporarily at zero to remove the additive null mode.
     The weighted reduced incidence matrix is solved directly by SVD, rather
@@ -226,10 +239,21 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
         if index_b:
             design[row_index, index_b - 1] = 1.0
 
+    if edge_weights not in EDGE_WEIGHT_MODES:
+        raise ValueError("edge_weights must be 'uncertainty' or 'equal'")
+    # Name the fit in error messages by its weighting, so a failure under
+    # "equal" does not read as if the setting had been ignored.
+    fit_name = "equal-weight" if edge_weights == "equal" else "weighted"
     uncertainties = network["DDG_uncertainty_kJ_mol"].to_numpy(dtype=float)
-    # Only uncertainty ratios affect a weighted fit. Scaling every whitened
-    # row by the same factor avoids overflow for uniformly tiny uncertainties.
-    relative_weights = uncertainties.min() / uncertainties
+    if edge_weights == "equal":
+        # Ordinary least squares: every row keeps weight one, so the
+        # "weighted" design below is the plain reduced incidence matrix.
+        relative_weights = np.ones(len(network), dtype=float)
+    else:
+        # Only uncertainty ratios affect a weighted fit. Scaling every
+        # whitened row by the same factor avoids overflow for uniformly tiny
+        # uncertainties.
+        relative_weights = uncertainties.min() / uncertainties
     if not np.isfinite(relative_weights).all() or np.any(relative_weights == 0.0):
         raise ValueError(
             "The weighted RBFE fit is numerically unresolved: uncertainty "
@@ -244,7 +268,7 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
         weighted_design, full_matrices=False
     )
     if not np.isfinite(singular_values).all() or singular_values.size == 0:
-        raise ValueError("The weighted RBFE fit is numerically unresolved")
+        raise ValueError(f"The {fit_name} RBFE fit is numerically unresolved")
     rank_tolerance = (
         np.finfo(float).eps
         * max(weighted_design.shape)
@@ -252,13 +276,13 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
     )
     if singular_values[-1] <= rank_tolerance:
         raise ValueError(
-            "The weighted RBFE fit is numerically unresolved: reduced "
+            f"The {fit_name} RBFE fit is numerically unresolved: reduced "
             "incidence matrix is rank deficient"
         )
     condition_number = singular_values[0] / singular_values[-1]
     if condition_number > MAX_WEIGHTED_CONDITION_NUMBER:
         raise ValueError(
-            "The weighted RBFE fit is numerically unsafe: "
+            f"The {fit_name} RBFE fit is numerically unsafe: "
             f"reduced incidence condition number {condition_number:.3g} exceeds "
             f"{MAX_WEIGHTED_CONDITION_NUMBER:.3g}"
         )
@@ -274,7 +298,19 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
     # The other term of the bound, eps * kappa * |x|, is left to the
     # condition-number limit above, so exact high-kappa trees stay accepted.
     # This is a first-order estimate, not a guarantee.
-    uncertainty_scale = uncertainties.min()
+    #
+    # uncertainty_scale is the noise SD per row of the fitted system, used
+    # for the bootstrap term below. Under "uncertainty" every row is divided
+    # by sigma_i / sigma_min, so each row carries noise with the same SD,
+    # sigma_min. Under "equal" the rows are not rescaled and row i carries its
+    # own SD sigma_i. The projected noise then has expected squared norm
+    # sum_i P_ii sigma_i^2 <= sigma_max^2 * trace(P) = redundant_edges *
+    # sigma_max^2, where P is the projector on the residual space. Using
+    # sigma_max therefore keeps the estimate an upper bound for "equal".
+    if edge_weights == "equal":
+        uncertainty_scale = uncertainties.max()
+    else:
+        uncertainty_scale = uncertainties.min()
     weighted_values = (
         network["DDG_kJ_mol"].to_numpy(dtype=float) * relative_weights
     )
@@ -284,10 +320,12 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
     residual_norm = float(
         np.linalg.norm(weighted_values - weighted_design @ anchored_fit)
     )
-    # qualstat.py applies this operator to noisy edge draws. In whitened units
-    # each draw adds independent noise with SD uncertainty_scale to every row,
-    # and its projection on the (n_edges - n_ligands + 1)-dimensional residual
-    # space has expected squared norm redundant_edges * uncertainty_scale**2.
+    # qualstat.py applies this operator to noisy edge draws. In the units of
+    # the fitted system each draw adds independent noise to every row, and
+    # its projection on the (n_edges - n_ligands + 1)-dimensional residual
+    # space has expected squared norm at most
+    # redundant_edges * uncertainty_scale**2 (exactly that under
+    # "uncertainty"; see uncertainty_scale above for "equal").
     # Using the root-mean-square residual over the draws covers them too.
     redundant_edges = len(network) - (len(ligands) - 1)
     rms_residual = math.hypot(
@@ -300,9 +338,17 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
         / singular_values[0]
     )
     if not math.isfinite(roundoff) or roundoff > MAX_FIT_ROUNDOFF_KJ_MOL:
+        # Under "uncertainty" the usual cause is a precise cycle that does
+        # not close. Under "equal" no row is up-weighted, so only very large
+        # edge SDs (large bootstrap draws) or closures can reach the limit.
+        cause = (
+            "closure error or large edge uncertainties in equally weighted cycles"
+            if edge_weights == "equal"
+            else "closure error in precisely weighted cycles"
+        )
         raise ValueError(
-            "The weighted RBFE fit is numerically unsafe: closure error in "
-            "precisely weighted cycles can shift fitted energies by about "
+            f"The {fit_name} RBFE fit is numerically unsafe: {cause} "
+            "can shift fitted energies by about "
             f"{roundoff:.3g} kJ/mol through float64 roundoff (limit "
             f"{MAX_FIT_ROUNDOFF_KJ_MOL:.0e} kJ/mol). Check the cycle closures "
             "and the edge uncertainties"
@@ -317,13 +363,21 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
     operator = np.vstack((np.zeros((1, len(network))), anchored_operator))
     operator -= operator.mean(axis=0, keepdims=True)
     if not np.isfinite(operator).all():
-        raise ValueError("The weighted RBFE fit is numerically unresolved")
+        raise ValueError(f"The {fit_name} RBFE fit is numerically unresolved")
     return ligands, operator
 
 
-def _fit_network_numpy(network: pd.DataFrame) -> pd.DataFrame:
-    """Fit zero-mean ligand energies and uncertainties by weighted least squares."""
-    ligands, operator = _energy_operator(network)
+def _fit_network_numpy(
+    network: pd.DataFrame, edge_weights: str = "uncertainty"
+) -> pd.DataFrame:
+    """Fit zero-mean ligand energies and uncertainties by least squares.
+
+    ``edge_weights`` is passed to ``_energy_operator``. In both modes the
+    supplied edge SDs are propagated through the fitted linear map, so under
+    ``equal`` the uncertainties still come from the edge SDs, not from the
+    cycle closures.
+    """
+    ligands, operator = _energy_operator(network, edge_weights)
     differences = network["DDG_kJ_mol"].to_numpy(dtype=float)
     uncertainties = network["DDG_uncertainty_kJ_mol"].to_numpy(dtype=float)
     energies = operator @ differences
@@ -333,7 +387,8 @@ def _fit_network_numpy(network: pd.DataFrame) -> pd.DataFrame:
         operator * uncertainties[None, :], axis=1
     )
     if not np.isfinite(energies).all() or not np.isfinite(fitted_uncertainties).all():
-        raise ValueError("The weighted RBFE fit produced non-finite results")
+        fit_name = "equal-weight" if edge_weights == "equal" else "weighted"
+        raise ValueError(f"The {fit_name} RBFE fit produced non-finite results")
     return pd.DataFrame(
         {
             "ligand": ligands,
@@ -566,7 +621,10 @@ def cycle_closure_diagnostics(
 
 
 def analyze(
-    network: pd.DataFrame, experimental: pd.DataFrame, backend: str = "auto"
+    network: pd.DataFrame,
+    experimental: pd.DataFrame,
+    backend: str = "auto",
+    edge_weights: str = "uncertainty",
 ) -> pd.DataFrame:
     """Fit network energies and align their mean to the experimental mean.
 
@@ -578,17 +636,31 @@ def analyze(
     ``cinnabar``, structural problems in Cinnabar's output and errors raised
     by Cinnabar itself are fatal. The estimator used is stored in
     ``result.attrs["estimator"]``.
+
+    ``edge_weights`` is ``uncertainty`` (default, 1/SD^2 weights, the
+    Cinnabar estimator) or ``equal`` (every edge weighted the same, as in
+    FEP+ cycle closure). Cinnabar always weights by the edge SDs, so
+    ``equal`` uses only the NumPy fit: ``auto`` then never calls Cinnabar,
+    and ``cinnabar`` raises ``ValueError``. The mode is stored in
+    ``result.attrs["edge_weights"]``.
     """
     _validate_inputs(network, experimental)
     _check_connected(network)
     if backend not in {"auto", "numpy", "cinnabar"}:
         raise ValueError("backend must be 'auto', 'numpy', or 'cinnabar'")
+    if edge_weights not in EDGE_WEIGHT_MODES:
+        raise ValueError("edge_weights must be 'uncertainty' or 'equal'")
+    if backend == "cinnabar" and edge_weights == "equal":
+        raise ValueError(
+            "Cinnabar supports only uncertainty weighting. Use "
+            "backend='numpy' or backend='auto' with edge_weights='equal'."
+        )
 
     # Keep one stable reference fit for every backend. Besides providing the
     # NumPy result, it detects Cinnabar outputs that lose a weak but resolvable
     # edge or report an inconsistent covariance.
     try:
-        stable_fit = _fit_network_numpy(network)
+        stable_fit = _fit_network_numpy(network, edge_weights)
     except ValueError as exc:
         # Inputs were validated above, so every error here is numerical. The
         # stable fit runs before any backend, so it stops all of them.
@@ -597,7 +669,12 @@ def analyze(
             "fit runs first"
         ) from exc
     calculated = stable_fit
-    estimator = "NumPy weighted least squares"
+    if edge_weights == "equal":
+        # Cinnabar has no equal-weight mode, so the NumPy fit is the result
+        # for numpy and auto alike (cinnabar + equal was rejected above).
+        estimator = "NumPy least squares (equal edge weights)"
+    else:
+        estimator = "NumPy weighted least squares"
     if backend == "cinnabar":
         cinnabar_fit = _fit_network_cinnabar(network)
         try:
@@ -610,7 +687,7 @@ def analyze(
             ) from exc
         calculated = cinnabar_fit
         estimator = "OpenFreeEnergy Cinnabar"
-    elif backend == "auto":
+    elif backend == "auto" and edge_weights == "uncertainty":
         try:
             cinnabar_fit = _fit_network_cinnabar(network)
             _check_cinnabar_fit(cinnabar_fit, stable_fit)
@@ -640,6 +717,7 @@ def analyze(
     result = result.sort_values("ligand", kind="stable").reset_index(drop=True)
     result.attrs["mean_shift_kJ_mol"] = float(shift)
     result.attrs["estimator"] = estimator
+    result.attrs["edge_weights"] = edge_weights
     return result
 
 
@@ -745,12 +823,29 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--edge-weights",
+        choices=EDGE_WEIGHT_MODES,
+        default="uncertainty",
+        help=(
+            "edge weighting of the network fit (default: uncertainty, weights "
+            "1/SD^2 as in Cinnabar; equal gives every edge the same weight, as "
+            "FEP+ cycle closure does, and uses only the NumPy fit)"
+        ),
+    )
+    parser.add_argument(
         "--cycle-closure",
         type=int,
         metavar="N",
         help="Assess all cycles containing at most N ligands (N must be at least 3)",
     )
     args = parser.parse_args()
+    # analyze rejects this pair with a hint that names the Python arguments;
+    # stop here first so the CLI hint names the flags instead.
+    if args.backend == "cinnabar" and args.edge_weights == "equal":
+        parser.error(
+            "Cinnabar supports only uncertainty weighting. Use --backend numpy "
+            "or --backend auto with --edge-weights equal."
+        )
 
     try:
         if args.cycle_closure is not None and args.cycle_closure < 3:
@@ -770,7 +865,12 @@ def main() -> None:
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", CinnabarMismatchWarning)
-                result = analyze(network, experimental, backend=args.backend)
+                result = analyze(
+                    network,
+                    experimental,
+                    backend=args.backend,
+                    edge_weights=args.edge_weights,
+                )
         finally:
             # Replay even when analyze fails, so earlier warnings are not lost.
             _report_warnings(caught)

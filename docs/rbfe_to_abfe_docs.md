@@ -69,6 +69,15 @@ the error message. From Python, `analyze` emits the fallback as a
 `CinnabarMismatchWarning`, and its mismatch error suggests `backend='auto'` or
 `backend='numpy'`.
 
+Everything above applies to the default edge weighting, `--edge-weights
+uncertainty`. With `--edge-weights equal` (see "Edge weighting" under
+"Statistical model") only the NumPy fit is used, because Cinnabar always
+weights edges by their supplied uncertainties. `--backend numpy` and
+`--backend auto` then both give the NumPy fit, and `auto` does not call
+Cinnabar at all. `--backend cinnabar` with `--edge-weights equal` is an error.
+The terminal summary then reports `Estimator: NumPy least squares (equal edge
+weights)`.
+
 ## Input files
 
 ### RBFE network
@@ -138,6 +147,14 @@ python scripts/rbfe_to_abfe.py network.csv experimental.csv \
   -o calculated_abfe.csv --backend cinnabar
 ```
 
+To split cycle closure errors evenly over the edges, as FEP+ cycle closure
+does, instead of weighting edges by their uncertainties:
+
+```bash
+python scripts/rbfe_to_abfe.py network.csv experimental.csv \
+  -o calculated_abfe.csv --edge-weights equal
+```
+
 Add cycle diagnostics for cycles containing at most five ligands:
 
 ```bash
@@ -165,7 +182,9 @@ Writing all edge equations as `d = A G + error`, the fit minimizes
 sum_i ((d_i - (A G)_i) / sigma_i)^2
 ```
 
-Thus smaller-uncertainty edges receive more weight. Adding a constant to every
+Thus smaller-uncertainty edges receive more weight. This is the default
+`uncertainty` weighting; "Edge weighting" below describes the `equal`
+alternative. Adding a constant to every
 ligand energy changes no relative difference, so one ligand is temporarily
 anchored at zero. The NumPy estimator scales the edge equations by
 `min(sigma) / sigma`, solves the reduced system directly with SVD, then
@@ -216,6 +235,71 @@ shift = mean(DG_exp - DG_calc)
 
 to all fitted energies. This shift changes neither pairwise differences nor
 their ranking.
+
+### Edge weighting
+
+`--edge-weights` (Python: `analyze(..., edge_weights=...)`) selects how cycle
+closure error is shared between edges. The default, `uncertainty`, minimizes
+
+```text
+sum_i ((d_i - (A G)_i) / sigma_i)^2
+```
+
+This is the Gaussian maximum-likelihood estimator that
+[Cinnabar](https://cinnabar.openfree.energy/en/stable/concepts/estimators.html)
+uses. `equal` gives every edge the same weight (ordinary least squares) and
+minimizes
+
+```text
+sum_i (d_i - (A G)_i)^2
+```
+
+The edge SDs then do not change the fitted energies. They still give the
+propagated uncertainties and enter the roundoff check (see below). Everything
+else stays the same: the SVD solve, the rank, condition-number and roundoff
+checks, and the mean alignment.
+
+Example: the triangle A->B = 1, B->C = 1, A->C = 3 kcal/mol has closure
+error 1. With equal SDs both modes give the fitted differences
+1.33 / 1.33 / 2.67 kcal/mol (A->B / B->C / A->C): each edge absorbs a third
+of the closure. With SDs 0.1 / 0.1 / 1 kcal/mol, `uncertainty` gives
+1.01 / 1.01 / 2.02 and the loose A->C edge absorbs almost all of the closure,
+while `equal` still gives 1.33 / 1.33 / 2.67. The tests check these numbers.
+
+`equal` matches how FEP+ cycle closure distributes closure error. This is an
+inference from published data, not a vendor statement: on Schrödinger's public
+FEP+ 21-4 benchmark
+([github.com/schrodinger/public_binding_free_energy_benchmark](https://github.com/schrodinger/public_binding_free_energy_benchmark),
+JACS set), equal weights reproduce the published ligand DG
+within 0.006 kcal/mol (the published values have two decimals) for Tyk2,
+CDK2, thrombin, PTP1B, p38 and BACE. Weighting by the Bennett errors differs
+from the published values by up to 0.33 kcal/mol (CDK2) and 0.42 kcal/mol
+(PTP1B). Other FEP+ versions or settings may behave differently. Li et al.
+(open-source weighted cycle closure, *J. Chem. Inf. Model.*) also describe the
+standard cycle-closure method as assuming that hysteresis is spread evenly over
+the paths.
+
+Under `equal`, `DG_calc_uncertainty_kJ_mol` is still the supplied edge SDs
+propagated through the (now unweighted) linear map,
+
+```text
+sigma_G_i^2 = sum_j M_ij^2 sigma_j^2
+```
+
+where `M` is the equal-weight edge-to-energy map. These are
+not FEP+'s CCC standard errors, which FEP+ derives from cycle hysteresis. Edge
+SDs are therefore still required and must be positive. The roundoff check uses
+the largest edge SD as the noise scale under `equal`, because the rows are no
+longer scaled to a common noise level; this keeps its estimate an upper bound.
+A single edge with a very large SD (around `1e10` kJ/mol on a triangle) can
+therefore stop an `equal` fit, because its bootstrap draws are that large.
+
+Which to choose:
+
+- `uncertainty` when the edge SDs are realistic. It is then the
+  minimum-variance estimator, and it is the Cinnabar result.
+- `equal` to compare with FEP+ results, or when the BAR (Bennett) standard
+  errors are known to be too small to weight edges by.
 
 ### What the output uncertainty includes
 
@@ -300,11 +384,12 @@ python -m tests.require_cinnabar_integration
 python -m unittest discover -s tests -v
 ```
 
-The tests cover sign conventions, analytical reconstruction cases, uncertainty
-scaling, arbitrary edge reversals, Cinnabar-reference output, cycle formulas,
-validation, and atomic file handling. CI runs the lightweight suite and a
-separate Conda suite. The Conda job first checks both Cinnabar imports and
-requires its explicit integration test to run exactly once without a skip.
+The tests cover sign conventions, analytical reconstruction cases, both
+edge weightings, uncertainty scaling, arbitrary edge reversals,
+Cinnabar-reference output, cycle formulas, validation, and atomic file
+handling. CI runs the lightweight suite and a separate Conda suite. The Conda
+job first checks both Cinnabar imports and requires its explicit integration
+test to run exactly once without a skip.
 
 Further reading:
 

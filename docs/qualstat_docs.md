@@ -98,6 +98,18 @@ values, as for the existing parametric method. For `taux`, calculated pair
 cutoffs use uncertainty propagated through the difference between the two
 fit-operator rows.
 
+The optional `edge_weights` key selects the network fit. The default,
+`edge_weights: uncertainty`, weights each edge by 1/SD^2 (the Cinnabar
+maximum-likelihood fit). `edge_weights: equal` gives every edge the same
+weight, which is how FEP+ cycle closure spreads closure error. The bootstrap
+still draws every edge from its own SD and applies the chosen fit, so edge SDs
+stay required.
+`edge_weights` is only valid with `bootstrap_method: network_parametric`; any
+other method rejects it. The report header prints the
+choice as `Edge weights: uncertainty` or `Edge weights: equal`. See
+`rbfe_to_abfe_docs.md`, section "Edge weighting", for the two objectives and
+when to choose each.
+
 This method avoids treating correlated fitted ligand energies as independent
 draws. The other methods remain available: `replacement` resamples complete
 rows, and `parametric` independently draws each calculated and experimental

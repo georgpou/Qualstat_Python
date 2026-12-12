@@ -21,8 +21,13 @@ class QualStatNetworkBootstrapTests(unittest.TestCase):
             "qualstat.py", "qualstat_network_bootstrap_test"
         )
 
-    def write_case(self, directory: Path, *, experimental_uncertainty=True):
-        """Write a small triangle network and deliberately reordered experiments."""
+    def write_case(
+        self, directory: Path, *, experimental_uncertainty=True, edge_weights=None
+    ):
+        """Write a small triangle network and deliberately reordered experiments.
+
+        ``edge_weights``, when given, is written to the YAML settings.
+        """
         network = write_csv(
             directory / "network.csv",
             ["ligand_A", "ligand_B", "DDG_kJ_mol", "DDG_uncertainty_kJ_mol"],
@@ -42,24 +47,83 @@ class QualStatNetworkBootstrapTests(unittest.TestCase):
             directory / "experimental.csv", experiment_header, experiment_rows
         )
         settings = directory / "settings.yaml"
-        settings.write_text(
-            yaml.safe_dump(
-                {
-                    "input_file": network.name,
-                    "experimental_file": experiment.name,
-                    "output_file": "report.log",
-                    "analysis_type": "abfe",
-                    "energy_unit": "kJ/mol",
-                    "bootstrap_rounds": 200,
-                    "bootstrap_method": "network_parametric",
-                    "random_seed": 2026,
-                    "statistics": {"MAD": True, "RMSD": True, "MSD": True},
-                },
-                sort_keys=False,
-            ),
-            encoding="utf-8",
-        )
+        document = {
+            "input_file": network.name,
+            "experimental_file": experiment.name,
+            "output_file": "report.log",
+            "analysis_type": "abfe",
+            "energy_unit": "kJ/mol",
+            "bootstrap_rounds": 200,
+            "bootstrap_method": "network_parametric",
+            "random_seed": 2026,
+            "statistics": {"MAD": True, "RMSD": True, "MSD": True},
+        }
+        if edge_weights is not None:
+            document["edge_weights"] = edge_weights
+        settings.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
         return settings, network, experiment
+
+    def test_equal_edge_weights_use_the_ols_fit_and_are_reported(self):
+        """edge_weights: equal fits the triangle by OLS and says so in the report.
+
+        The triangle A->B = 1.2, B->C = -2.0, C->A = 0.5 has closure -0.3,
+        so OLS adds 0.1 to every edge in the cycle direction. Centered OLS
+        energies are G_A = -0.7/3, G_B = 3.2/3, G_C = -2.5/3; the
+        experimental mean -6 is then added. Propagated SDs follow
+        sigma_A = sqrt(s_AB^2 + s_CA^2) / 3 and so on.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            settings, _, _ = self.write_case(directory, edge_weights="equal")
+            config = self.qs.load_config(settings)
+            data, fit = self.qs.read_network_dataset(config)
+
+            self.assertEqual(data.ligand_a, ("A", "B", "C"))
+            np.testing.assert_allclose(
+                data.calculated,
+                (-6.0 - 0.7 / 3.0, -6.0 + 3.2 / 3.0, -6.0 - 2.5 / 3.0),
+                rtol=0.0,
+                atol=1.0e-12,
+            )
+            np.testing.assert_allclose(
+                data.calculated_uncertainty,
+                (
+                    math.hypot(0.2, 0.4) / 3.0,
+                    math.hypot(0.2, 0.3) / 3.0,
+                    math.hypot(0.3, 0.4) / 3.0,
+                ),
+                rtol=1.0e-12,
+            )
+            # The bootstrap reuses the same equal-weight operator.
+            np.testing.assert_allclose(
+                fit.operator @ np.asarray(fit.edge_values),
+                (-0.7 / 3.0, 3.2 / 3.0, -2.5 / 3.0),
+                rtol=0.0,
+                atol=1.0e-12,
+            )
+
+            completed = run_python(
+                [str(REPO_ROOT / "scripts" / "qualstat.py"), str(settings)],
+                cwd=directory,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = (directory / "report.log").read_text(encoding="utf-8")
+        self.assertIn("\nEdge weights: equal\n", report)
+        self.assertIn("Point estimates: equal-weight NumPy fit", report)
+        self.assertIn("fixed equal-weight NumPy fit", report)
+
+    def test_default_network_report_names_uncertainty_weights(self):
+        """Without the key the report states the default weighting."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            settings, _, _ = self.write_case(directory)
+            completed = run_python(
+                [str(REPO_ROOT / "scripts" / "qualstat.py"), str(settings)],
+                cwd=directory,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            report = (directory / "report.log").read_text(encoding="utf-8")
+        self.assertIn("\nEdge weights: uncertainty\n", report)
 
     def test_reads_literal_ids_and_aligns_reordered_experimental_rows(self):
         """Preserve literal ligand IDs and align experimental rows by ID."""

@@ -183,6 +183,37 @@ class QualStatExampleTests(unittest.TestCase):
         # Recommended reporting form names the method next to the SD.
         self.assertIn("(`network_parametric` bootstrap SD 0.063, 1,000 rounds)", docs)
 
+    def test_docs_explain_the_two_edge_weighting_modes(self):
+        """The docs name both keywords, the triangle numbers and the FEP+ caveats."""
+        rbfe_docs = (REPO_ROOT / "docs" / "rbfe_to_abfe_docs.md").read_text(encoding="utf-8")
+        qualstat_docs = (REPO_ROOT / "docs" / "qualstat_docs.md").read_text(encoding="utf-8")
+        readme = (REPO_ROOT / "readme.md").read_text(encoding="utf-8")
+
+        self.assertIn("### Edge weighting", rbfe_docs)
+        # Both objective functions and the worked triangle, as the code produces it.
+        self.assertIn("sum_i (d_i - (A G)_i)^2", rbfe_docs)
+        self.assertIn("1.33 / 1.33 / 2.67", rbfe_docs)
+        self.assertIn("1.01 / 1.01 / 2.02", rbfe_docs)
+        self.assertIn("--edge-weights equal", rbfe_docs)
+        self.assertIn("`--backend cinnabar` with `--edge-weights equal` is an error", rbfe_docs)
+        # The FEP+ link is an inference from public data, not a vendor claim.
+        self.assertIn("public_binding_free_energy_benchmark", rbfe_docs)
+        self.assertIn("within 0.006 kcal/mol", rbfe_docs)
+        self.assertIn("not FEP+'s CCC standard errors", rbfe_docs)
+
+        self.assertIn("edge_weights: equal", qualstat_docs)
+        self.assertIn(
+            "`edge_weights` is only valid with `bootstrap_method: network_parametric`",
+            qualstat_docs,
+        )
+        for keyword in (
+            "--edge-weights equal",
+            'edge_weights="equal"',
+            "edge_weights: equal",
+        ):
+            with self.subTest(keyword=keyword):
+                self.assertIn(keyword, readme)
+
     def test_rbfe_to_abfe_example_runs_and_matches_committed_tables(self):
         """A fresh run reproduces the committed example tables and run.log.
 

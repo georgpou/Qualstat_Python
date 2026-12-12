@@ -53,6 +53,14 @@ Cinnabar error stops the analysis. Select `--backend cinnabar` or
 `--backend numpy` when a workflow must require one implementation. The terminal
 summary reports which estimator was used.
 
+The network fit weights each edge by its uncertainty by default
+(`--edge-weights uncertainty`), which is the Cinnabar maximum-likelihood
+approach. To split cycle closure error evenly over the edges, as FEP+ cycle
+closure does, use `--edge-weights equal` on the command line,
+`analyze(..., edge_weights="equal")` from Python, or `edge_weights: equal` in a
+QualStat `network_parametric` configuration. The equal-weight fit uses only
+NumPy. See `docs/rbfe_to_abfe_docs.md`, section "Edge weighting".
+
 ## Quick start
 
 Create a fully commented QualStat configuration:
