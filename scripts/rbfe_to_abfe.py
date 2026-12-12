@@ -369,9 +369,11 @@ def _check_cinnabar_fit(
     tight for the shared float64, kJ/mol calculation; uncertainties must agree
     as well because a plausible mean with a lost covariance is still unsafe.
 
-    Numeric disagreement raises ``CinnabarMismatchError``. Duplicate or missing
-    ligands raise a plain ``ValueError`` because they point to a broken
-    installation rather than lost precision, so no backend may ignore them.
+    Numeric disagreement raises ``CinnabarMismatchError``. A non-finite value
+    names the affected quantity but gives no numerical difference. Duplicate or
+    missing ligands raise a plain ``ValueError`` because they point to a broken
+    installation rather than lost precision, so neither backend that calls
+    Cinnabar (``auto`` or ``cinnabar``) may ignore them.
     """
     # Structural checks: fatal for every backend.
     if calculated["ligand"].duplicated().any():
@@ -384,11 +386,19 @@ def _check_cinnabar_fit(
 
     reference_energy = reference["DG_calc_kJ_mol"].to_numpy(dtype=float).copy()
     observed_energy = observed["DG_calc_kJ_mol"].to_numpy(dtype=float).copy()
-    reference_energy -= reference_energy.mean()
-    observed_energy -= observed_energy.mean()
     # Numeric checks: auto may replace the Cinnabar fit with NumPy on these.
+    # Check finiteness before centering: inf - inf would otherwise raise
+    # FloatingPointError under np.errstate(invalid="raise") before the
+    # mismatch is classified.
     if not np.isfinite(observed_energy).all():
         raise CinnabarMismatchError("Cinnabar returned non-finite energies")
+    reference_energy -= reference_energy.mean()
+    observed_energy -= observed_energy.mean()
+    # Very large finite energies can still overflow while centering.
+    if not np.isfinite(observed_energy).all():
+        raise CinnabarMismatchError(
+            "Cinnabar energies became non-finite when mean-centered"
+        )
     if not np.allclose(
         observed_energy,
         reference_energy,
@@ -592,7 +602,7 @@ def analyze(
         except CinnabarMismatchError as exc:
             # An explicit request never falls back; point to the options that do.
             raise CinnabarMismatchError(
-                f"{exc}. Use --backend auto or --backend numpy to get the "
+                f"{exc}. Use backend='auto' or backend='numpy' to get the "
                 "stable NumPy fit."
             ) from exc
         calculated = cinnabar_fit
@@ -691,11 +701,29 @@ def read_inputs(
     return network, experimental
 
 
+def _report_warnings(caught: Sequence[warnings.WarningMessage]) -> None:
+    """Print warnings recorded during ``analyze`` on stderr.
+
+    A ``CinnabarMismatchWarning`` becomes one ``Warning: ...`` line. Other
+    warnings keep Python's usual ``file:line`` format.
+    """
+    for warning in caught:
+        if issubclass(warning.category, CinnabarMismatchWarning):
+            print(f"Warning: {warning.message}", file=sys.stderr)
+        else:
+            warnings.showwarning(
+                warning.message, warning.category, warning.filename, warning.lineno
+            )
+
+
 def main() -> None:
     """Read CSV inputs, run the analysis, and write the requested CSV files.
 
-    A ``CinnabarMismatchWarning`` from ``auto`` is printed as one
-    ``Warning: ...`` line on stderr instead of Python's ``file:line`` format.
+    CLI warning policy: a ``CinnabarMismatchWarning`` from ``auto`` is always
+    printed as one ``Warning: ...`` line on stderr, even under ``-W ignore``,
+    because it says which estimator produced the output. Other warnings follow
+    Python's filters. Warnings recorded before a failure are still printed,
+    ahead of the error message.
     """
     parser = argparse.ArgumentParser(
         description="Reconstruct and mean-align ligand free energies from an RBFE network."
@@ -734,17 +762,14 @@ def main() -> None:
             (args.network_csv, args.experimental_csv), requested_paths
         )
         network, experimental = read_inputs(args.network_csv, args.experimental_csv)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", CinnabarMismatchWarning)
-            result = analyze(network, experimental, backend=args.backend)
-        for warning in caught:
-            if issubclass(warning.category, CinnabarMismatchWarning):
-                print(f"Warning: {warning.message}", file=sys.stderr)
-            else:
-                # Leave unrelated warnings in Python's usual format.
-                warnings.showwarning(
-                    warning.message, warning.category, warning.filename, warning.lineno
-                )
+        caught: list[warnings.WarningMessage] = []
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", CinnabarMismatchWarning)
+                result = analyze(network, experimental, backend=args.backend)
+        finally:
+            # Replay even when analyze fails, so earlier warnings are not lost.
+            _report_warnings(caught)
         outputs = [(result, args.output)]
 
         if args.cycle_closure is not None:
@@ -755,6 +780,13 @@ def main() -> None:
 
         # Do not touch output files until every requested calculation has succeeded.
         _write_csvs_atomically(outputs)
+    except CinnabarMismatchError as exc:
+        # analyze's hint names the Python argument; give the CLI flags instead.
+        detail = exc.__cause__ if exc.__cause__ is not None else exc
+        parser.error(
+            f"{detail}. Use --backend auto or --backend numpy to get the "
+            "stable NumPy fit."
+        )
     except Exception as exc:
         parser.error(str(exc))
 

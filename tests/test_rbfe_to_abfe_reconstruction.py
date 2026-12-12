@@ -304,8 +304,65 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
         # A common offset is an arbitrary gauge; uncertainty changes are not.
         self.rbfe._check_cinnabar_fit(candidate, stable_fit)
         candidate.loc[0, "DG_calc_uncertainty_kJ_mol"] *= 1.01
-        with self.assertRaisesRegex(ValueError, "edge-propagated uncertainties"):
+        # The subclass matters: auto falls back only on CinnabarMismatchError.
+        with self.assertRaisesRegex(
+            self.rbfe.CinnabarMismatchError, "edge-propagated uncertainties"
+        ):
             self.rbfe._check_cinnabar_fit(candidate, stable_fit)
+
+    def test_numeric_cinnabar_errors_fall_back_under_strict_floating_point(self):
+        """NaN, infinity and SD-only errors are mismatches in both modes (audit S6).
+
+        Under ``np.errstate(all="raise")`` a mismatch must still be classified
+        as ``CinnabarMismatchError``, not surface as ``FloatingPointError``.
+        """
+        def corrupt(column, value=None, factor=None):
+            """Return a fake Cinnabar fit with one value of ``column`` changed."""
+            def fit(network):
+                """Copy the stable fit and corrupt its first ligand."""
+                calculated = self.rbfe._fit_network_numpy(network)
+                if factor is None:
+                    calculated.loc[0, column] = value
+                else:
+                    calculated.loc[0, column] *= factor
+                return calculated
+            return fit
+
+        cases = {
+            "nan energy": (corrupt("DG_calc_kJ_mol", np.nan), "non-finite energies"),
+            "+inf energy": (corrupt("DG_calc_kJ_mol", np.inf), "non-finite energies"),
+            "-inf energy": (corrupt("DG_calc_kJ_mol", -np.inf), "non-finite energies"),
+            "nan SD": (
+                corrupt("DG_calc_uncertainty_kJ_mol", np.nan),
+                "non-finite uncertainties",
+            ),
+            "inf SD": (
+                corrupt("DG_calc_uncertainty_kJ_mol", np.inf),
+                "non-finite uncertainties",
+            ),
+            "SD only": (
+                corrupt("DG_calc_uncertainty_kJ_mol", factor=1.01),
+                "edge-propagated uncertainties",
+            ),
+        }
+        network, experimental = self.network(), self.experimental()
+        expected = self.rbfe.analyze(network, experimental, backend="numpy")
+        for name, (fit, message) in cases.items():
+            with self.subTest(case=name, backend="auto"), \
+                    mock.patch.object(self.rbfe, "_fit_network_cinnabar", fit), \
+                    np.errstate(all="raise"):
+                with self.assertWarnsRegex(self.rbfe.CinnabarMismatchWarning, message):
+                    result = self.rbfe.analyze(network, experimental, backend="auto")
+                self.assertEqual(result.attrs["estimator"], "NumPy weighted least squares")
+                pd.testing.assert_frame_equal(result, expected)
+            with self.subTest(case=name, backend="cinnabar"), \
+                    mock.patch.object(self.rbfe, "_fit_network_cinnabar", fit), \
+                    np.errstate(all="raise"):
+                with self.assertRaisesRegex(
+                    self.rbfe.CinnabarMismatchError, message
+                ) as caught:
+                    self.rbfe.analyze(network, experimental, backend="cinnabar")
+                self.assertIs(type(caught.exception), self.rbfe.CinnabarMismatchError)
 
 
     def fake_cinnabar(self, energy_error: float = 0.0, gauge_offset: float = 12.5):
@@ -339,14 +396,17 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
         pd.testing.assert_frame_equal(result, expected)
 
     def test_explicit_cinnabar_backend_rejects_a_mismatch(self):
-        """An explicit cinnabar request raises and points to auto or numpy."""
+        """An explicit cinnabar request raises and names the API alternatives."""
         with self.fake_cinnabar(energy_error=1.0e-3):
             with self.assertRaisesRegex(
-                self.rbfe.CinnabarMismatchError, "--backend auto or --backend numpy"
-            ):
+                self.rbfe.CinnabarMismatchError,
+                "backend='auto' or backend='numpy'",
+            ) as caught:
                 self.rbfe.analyze(
                     self.network(), self.experimental(), backend="cinnabar"
                 )
+        # CLI flags belong to the command line, not the Python API (audit M2).
+        self.assertNotIn("--backend", str(caught.exception))
 
     def test_matching_cinnabar_fit_is_kept_by_both_backends(self):
         """A Cinnabar fit that differs only by a gauge offset is used without a warning."""

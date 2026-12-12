@@ -7,6 +7,7 @@ import io
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -93,6 +94,7 @@ class RbfeToAbfeCliTests(unittest.TestCase):
         rbfe = load_script_module("rbfe_to_abfe.py", "rbfe_to_abfe_cli_warning_test")
 
         def mismatched_fit(network):
+            """Return the stable fit with one ligand moved by 1e-3 kJ/mol."""
             calculated = rbfe._fit_network_numpy(network)
             calculated.loc[0, "DG_calc_kJ_mol"] += 1.0e-3
             return calculated
@@ -120,23 +122,75 @@ class RbfeToAbfeCliTests(unittest.TestCase):
             self.assertTrue(lines[0].endswith("Using NumPy weighted least squares instead."))
             self.assertTrue(output.exists())
 
+    def run_main_in_process(self, rbfe, directory: Path, *extra):
+        """Run ``rbfe.main()`` in-process and return (exit code, stdout, stderr)."""
+        network, experiment = self.write_inputs(directory)
+        output = directory / "calculated_abfe.csv"
+        argv = ["rbfe_to_abfe.py", str(network), str(experiment), "-o", str(output), *extra]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = 0
+        with mock.patch.object(sys, "argv", argv), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            try:
+                rbfe.main()
+            except SystemExit as exc:
+                code = exc.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_mismatch_error_names_flags_and_keeps_earlier_warnings(self):
+        """A failed run still prints warnings raised before it (audits M2, M3)."""
+        rbfe = load_script_module("rbfe_to_abfe.py", "rbfe_to_abfe_cli_failure_test")
+
+        def warning_then_mismatch(network):
+            """Warn about something unrelated, then return a mismatched fit."""
+            warnings.warn("unrelated backend notice", UserWarning)
+            calculated = rbfe._fit_network_numpy(network)
+            calculated.loc[0, "DG_calc_kJ_mol"] += 1.0e-3
+            return calculated
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(rbfe, "_fit_network_cinnabar", warning_then_mismatch):
+            code, _, stderr = self.run_main_in_process(
+                rbfe, Path(directory), "--backend", "cinnabar"
+            )
+            output_exists = (Path(directory) / "calculated_abfe.csv").exists()
+
+        self.assertEqual(code, 2)
+        self.assertFalse(output_exists)
+        self.assertIn("unrelated backend notice", stderr)
+        self.assertIn("Cinnabar energies disagree", stderr)
+        self.assertIn("Use --backend auto or --backend numpy", stderr)
+        self.assertNotIn("backend='auto'", stderr)
+        # The replayed warning comes before the error message.
+        self.assertLess(
+            stderr.index("unrelated backend notice"),
+            stderr.index("Cinnabar energies disagree"),
+        )
+
     @unittest.skipUnless(HAS_CINNABAR, "OpenFreeEnergy Cinnabar is not installed")
     def test_auto_falls_back_on_the_issue_11_chain_with_real_cinnabar(self):
         """With real Cinnabar 0.6.1, the issue #11 chain falls back to NumPy."""
-        # At a 1e6 uncertainty ratio Cinnabar 0.6.1 is off by about 1e-5 kJ/mol,
-        # above the 1e-7 kJ/mol tolerance; auto must still succeed with NumPy.
+        # At a 1e8 uncertainty ratio Cinnabar 0.6.1 drops the weak mode and
+        # returns C - B of about -0.5 kJ/mol instead of 2, a clear mismatch.
+        # NumPy still resolves the chain, so auto must succeed with NumPy.
         with tempfile.TemporaryDirectory() as directory:
             completed, output = self.run_cli(
                 Path(directory),
-                rows=[["A", "B", 1.0, 1.0e-6], ["B", "C", 2.0, 1.0]],
+                rows=[["A", "B", 1.0, 1.0e-8], ["B", "C", 2.0, 1.0]],
                 experimental=[["A", 0.0], ["B", 1.0], ["C", 3.0]],
             )
 
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertIn("Estimator: NumPy weighted least squares", completed.stdout)
-            self.assertRegex(
-                completed.stderr, r"^Warning: Cinnabar energies disagree[^\n]*\n$"
-            )
+            # Exactly one fallback line; unrelated stderr lines are tolerated.
+            # The mocked test above checks the exact formatting.
+            fallback_lines = [
+                line
+                for line in completed.stderr.splitlines()
+                if line.startswith("Warning: Cinnabar energies disagree")
+            ]
+            self.assertEqual(len(fallback_lines), 1, completed.stderr)
             result = pd.read_csv(output).set_index("ligand")["DG_calc_kJ_mol"]
             self.assertAlmostEqual(result["C"] - result["B"], 2.0, delta=1.0e-7)
 
