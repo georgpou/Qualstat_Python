@@ -81,8 +81,20 @@ B,-23.0,0.0
 ```
 
 Ligand IDs are matched literally, so the experimental rows can use any order.
-If the uncertainty column is absent, its values are treated as zero. Supplied
-experimental uncertainties must be finite and non-negative. RBFE edge
+The header must be exactly one of these two lines, with no extra, repeated or
+space-padded column names:
+
+```csv
+ligand,DG_exp_kJ_mol
+ligand,DG_exp_kJ_mol,DG_exp_uncertainty_kJ_mol
+```
+
+Any other header stops the run before a report is written, so a misspelt
+uncertainty column cannot be mistaken for an omitted one. If the uncertainty
+column is absent, its values are treated as zero, and the report says
+`Experimental uncertainties: not supplied; treated as zero` (otherwise
+`Experimental uncertainties: supplied`). Supplied experimental uncertainties
+must be finite and non-negative. RBFE edge
 uncertainties must be positive as in `rbfe_to_abfe`.
 
 Point estimates use the weighted NumPy fit of the original network and are
@@ -97,6 +109,17 @@ floating-point precision. Metric eligibility is fixed from the original
 values, as for the existing parametric method. For `taux`, calculated pair
 cutoffs use uncertainty propagated through the difference between the two
 fit-operator rows.
+
+The float64 fit cannot return mathematically equal energies exactly; they
+differ by roundoff that depends on the edge order. Fitted energies that agree
+within 1e-5 kJ/mol (ten times the largest roundoff `rbfe_to_abfe` accepts per
+energy, and 100 times finer than three-decimal input) are therefore given one
+shared value before the metrics are scored. Ties then rank as ties for `rho`,
+`tau` and `PI`, and a constant prediction leaves `R` and `rho` undefined. For
+the same reason a `taux` pair counts only if each difference exceeds its
+cutoff by more than 1e-5 kJ/mol, so a pair exactly at the cutoff is excluded
+whatever the edge order or the experimental offset. Bootstrap draws are not
+merged, because random draws do not produce exact ties.
 
 The optional `edge_weights` key selects the network fit. The default,
 `edge_weights: uncertainty`, weights each edge by 1/SD^2 (the Cinnabar
@@ -328,7 +351,12 @@ Let `c_i` be calculated values, `e_i` experimental values, and
 | `ROCar` | Compatibility-only 21-threshold legacy ROC quantity. Do not use it for continuous ABFE/RBFE energies. |
 
 `tau`, `taux`, `taur`, and `taurx` return `nan` when no eligible comparisons
-exist. Other mathematically undefined values, such as correlation with a
+exist. A `taux` pair is significant when both its calculated and its
+experimental difference exceed `significance_multiplier` times the combined
+uncertainty. The difference must exceed that cutoff by more than 1e-5 energy
+units, so a pair exactly at the cutoff is excluded even when float64
+subtraction rounds it slightly above (for example, -38.355 - -40 gives
+1.6450000000000031). The margin is 100 times finer than three-decimal input. Other mathematically undefined values, such as correlation with a
 constant vector, also appear as `nan` without stopping the remaining metrics.
 
 ## RBFE cycle analysis

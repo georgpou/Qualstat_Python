@@ -60,6 +60,25 @@ RBFE_HEADER = (
     "experimental",
     "experimental_uncertainty",
 )
+# The two documented network_parametric experimental CSV headers. The
+# uncertainty column is optional, so any other header is rejected: a
+# misspelt or padded uncertainty column must not read as "no uncertainties".
+EXPERIMENTAL_HEADERS = (
+    ("ligand", "DG_exp_kJ_mol"),
+    ("ligand", "DG_exp_kJ_mol", "DG_exp_uncertainty_kJ_mol"),
+)
+
+# Smallest fitted-energy difference (kJ/mol) that network_parametric treats as
+# real. The SVD fit cannot return mathematically equal energies exactly: they
+# differ by float64 roundoff that depends on the edge order. rbfe_to_abfe
+# rejects any fit whose estimated roundoff exceeds MAX_FIT_ROUNDOFF_KJ_MOL
+# (1e-6) per energy, so a pair difference can carry up to about twice that.
+# Ten times the limit leaves room for that doubling and for the estimate
+# being first order. It is still 100 times finer than the three-decimal
+# resolution of the input energies. Differences at or below this value count
+# as ties, and pair differences must clear a significance cutoff by more
+# than it.
+NUMERICAL_TOLERANCE_KJ_MOL = 10.0 * rbfe_to_abfe.MAX_FIT_ROUNDOFF_KJ_MOL
 
 TEMPLATE_TEXT = """# CSV file containing ABFE values or directed RBFE transformations.
 input_file: results.csv
@@ -163,11 +182,17 @@ class CycleResult:
 
 @dataclass(frozen=True)
 class NetworkBootstrap:
-    """Fixed linear fit used to transform repeated independent edge draws."""
+    """Fixed linear fit used to transform repeated independent edge draws.
+
+    ``experimental_uncertainty_supplied`` records whether the experimental
+    CSV had an uncertainty column (False means its SDs were set to zero), so
+    the report can say which.
+    """
 
     operator: np.ndarray
     edge_values: tuple[float, ...]
     edge_uncertainties: tuple[float, ...]
+    experimental_uncertainty_supplied: bool = True
 
 
 def write_template(
@@ -432,6 +457,30 @@ def read_dataset(config: Config) -> Dataset:
     )
 
 
+def _merge_numerical_ties(values: np.ndarray) -> np.ndarray:
+    """Give fitted energies that agree within roundoff one shared value.
+
+    The values are sorted, and a new group starts wherever the gap to the
+    previous value exceeds NUMERICAL_TOLERANCE_KJ_MOL. Every member of a
+    group then receives the group mean, so ties are exact for the metrics
+    (average ranks, constant-vector checks, tie rules of tau and PI) and the
+    overall mean, hence the alignment, is unchanged up to rounding. Sorting
+    makes the grouping independent of the edge order.
+    """
+    order = np.argsort(values, kind="stable")
+    merged = values.copy()
+    start = 0
+    for end in range(1, len(order) + 1):
+        if (
+            end == len(order)
+            or values[order[end]] - values[order[end - 1]] > NUMERICAL_TOLERANCE_KJ_MOL
+        ):
+            group = order[start:end]
+            merged[group] = math.fsum(values[group].tolist()) / len(group)
+            start = end
+    return merged
+
+
 def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
     """Fit the original RBFE network and align its energies to experimental means.
 
@@ -441,6 +490,16 @@ def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
     """
     if config.experimental_file is None:
         raise ValueError("experimental_file is required for network_parametric")
+    # Check the raw header before pandas reads the file, so duplicate names
+    # are seen as written rather than renamed to "name.1".
+    with config.experimental_file.open(newline="", encoding="utf-8-sig") as handle:
+        experimental_header = tuple(next(csv.reader(handle), ()))
+    if experimental_header not in EXPERIMENTAL_HEADERS:
+        raise ValueError(
+            "experimental_file header must be exactly "
+            + " or ".join(",".join(header) for header in EXPERIMENTAL_HEADERS)
+            + f"; got {list(experimental_header)!r}"
+        )
 
     network, experimental = rbfe_to_abfe.read_inputs(
         config.input_file, config.experimental_file
@@ -462,7 +521,8 @@ def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
     experimental_values = pd.to_numeric(
         by_ligand["DG_exp_kJ_mol"], errors="coerce"
     ).to_numpy(dtype=float)
-    if "DG_exp_uncertainty_kJ_mol" in experimental.columns:
+    experimental_uncertainty_supplied = len(experimental_header) == 3
+    if experimental_uncertainty_supplied:
         experimental_uncertainties = pd.to_numeric(
             by_ligand["DG_exp_uncertainty_kJ_mol"], errors="coerce"
         ).to_numpy(dtype=float)
@@ -483,6 +543,7 @@ def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
     experimental_mean = math.fsum(experimental_values.tolist()) / len(ligands)
     calculated_mean = math.fsum(calculated_values.tolist()) / len(ligands)
     calculated_values += experimental_mean - calculated_mean
+    calculated_values = _merge_numerical_ties(calculated_values)
 
     data = Dataset(
         ligand_a=tuple(str(ligand) for ligand in ligands),
@@ -498,6 +559,7 @@ def read_network_dataset(config: Config) -> tuple[Dataset, NetworkBootstrap]:
         operator=operator,
         edge_values=tuple(float(value) for value in edge_values),
         edge_uncertainties=tuple(float(value) for value in edge_uncertainties),
+        experimental_uncertainty_supplied=experimental_uncertainty_supplied,
     )
     return data, bootstrap
 
@@ -563,24 +625,36 @@ def _draw_network_parametric(
 def _network_metric_context(
     data: Dataset, multiplier: float, bootstrap: NetworkBootstrap
 ) -> MetricContext:
-    """Freeze metric eligibility, using correlated fit errors for ``taux`` pairs."""
+    """Freeze metric eligibility, using correlated fit errors for ``taux`` pairs.
+
+    A pair counts only if each difference exceeds its cutoff by more than
+    NUMERICAL_TOLERANCE_KJ_MOL. This keeps the strict ``>`` rule while
+    stopping roundoff from deciding a pair that sits on the cutoff. The
+    fitted difference comes straight from the operator rows and the edge
+    values, so it does not depend on the experimental alignment offset.
+    """
     context = build_metric_context(data, multiplier)
     operator = bootstrap.operator
+    edge_values = np.asarray(bootstrap.edge_values, dtype=float)
     edge_uncertainties = np.asarray(bootstrap.edge_uncertainties, dtype=float)
     taux_pairs = []
     for i in range(len(data.calculated)):
         for j in range(i + 1, len(data.calculated)):
+            difference_row = operator[i] - operator[j]
+            calculated_difference = abs(float(difference_row @ edge_values))
             calculated_difference_uncertainty = float(
-                np.hypot.reduce((operator[i] - operator[j]) * edge_uncertainties)
+                np.hypot.reduce(difference_row * edge_uncertainties)
             )
             experimental_difference_uncertainty = math.hypot(
                 data.experimental_uncertainty[i], data.experimental_uncertainty[j]
             )
             if (
-                abs(data.calculated[i] - data.calculated[j])
-                > multiplier * calculated_difference_uncertainty
+                calculated_difference
+                - multiplier * calculated_difference_uncertainty
+                > NUMERICAL_TOLERANCE_KJ_MOL
                 and abs(data.experimental[i] - data.experimental[j])
-                > multiplier * experimental_difference_uncertainty
+                - multiplier * experimental_difference_uncertainty
+                > NUMERICAL_TOLERANCE_KJ_MOL
             ):
                 taux_pairs.append((i, j))
     return replace(context, taux_pairs=tuple(taux_pairs))
@@ -745,7 +819,9 @@ def render_report(
     data: Dataset,
     results: Sequence[MetricResult],
     cycles: Sequence[CycleResult],
+    network_bootstrap: NetworkBootstrap | None = None,
 ) -> str:
+    """Format the report. ``network_bootstrap`` is given for network_parametric runs."""
     seed = "random" if config.random_seed is None else str(config.random_seed)
     lines = [
         "Python QualStat",
@@ -771,6 +847,19 @@ def render_report(
                 f"Point estimates: {fit_name} of the original RBFE network, "
                 "mean-aligned to the original experimental values",
                 f"Experimental input: {config.experimental_file}",
+            ]
+        )
+        if network_bootstrap is not None:
+            lines.append(
+                "Experimental uncertainties: "
+                + (
+                    "supplied"
+                    if network_bootstrap.experimental_uncertainty_supplied
+                    else "not supplied; treated as zero"
+                )
+            )
+        lines.extend(
+            [
                 f"Edge weights: {config.edge_weights}",
                 "Uncertainty method: independent Gaussian draws per RBFE edge, "
                 f"fixed {fit_name}, and one experimental draw per ligand "
@@ -854,7 +943,7 @@ def run(config_path: Path) -> str:
         if config.analysis_type == "rbfe" and config.cycle_analysis
         else ()
     )
-    report = render_report(config, data, results, cycles)
+    report = render_report(config, data, results, cycles, network_bootstrap)
     config.output_file.write_text(report, encoding="utf-8")
     print(report, end="")
     return report

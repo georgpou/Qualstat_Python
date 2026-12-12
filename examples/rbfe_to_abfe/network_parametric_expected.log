@@ -9,6 +9,7 @@ Significance multiplier: 1.645
 Seed: 2026
 Point estimates: weighted NumPy fit of the original RBFE network, mean-aligned to the original experimental values
 Experimental input: <ABSOLUTE_PATH_TO_EXPERIMENTAL_DATA>
+Experimental uncertainties: not supplied; treated as zero
 Edge weights: uncertainty
 Uncertainty method: independent Gaussian draws per RBFE edge, fixed weighted NumPy fit, and one experimental draw per ligand used for both alignment and scoring
 Assumption: RBFE edge errors are independent. Experimental uncertainties are independent across ligands

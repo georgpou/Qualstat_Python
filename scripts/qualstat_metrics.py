@@ -37,6 +37,15 @@ METRIC_DESCRIPTIONS = {
 }
 
 
+# Margin, in the input energy unit, by which a taux pair difference must
+# exceed its cutoff. Subtracting two three-decimal values in float64 can land
+# just above or below an exact decimal cutoff (-38.355 - -40 gives
+# 1.6450000000000031), so without a margin a common energy shift could change
+# which pairs count. 1e-5 is far above that roundoff and 100 times finer than
+# three-decimal input, so the strict ">" rule is kept for every real pair.
+TAUX_CUTOFF_MARGIN = 1.0e-5
+
+
 @dataclass(frozen=True)
 class Dataset:
     """CSV rows kept as aligned columns."""
@@ -140,8 +149,10 @@ def build_metric_context(data: Dataset, multiplier: float) -> MetricContext:
                 data.experimental_uncertainty[i], data.experimental_uncertainty[j]
             )
             if (
-                abs(data.calculated[i] - data.calculated[j]) > calculated_cutoff
-                and abs(data.experimental[i] - data.experimental[j]) > experimental_cutoff
+                abs(data.calculated[i] - data.calculated[j]) - calculated_cutoff
+                > TAUX_CUTOFF_MARGIN
+                and abs(data.experimental[i] - data.experimental[j]) - experimental_cutoff
+                > TAUX_CUTOFF_MARGIN
             ):
                 taux_pairs.append((i, j))
 
