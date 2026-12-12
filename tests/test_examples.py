@@ -162,9 +162,21 @@ class QualStatExampleTests(unittest.TestCase):
         docs = (REPO_ROOT / "docs" / "qualstat_docs.md").read_text(encoding="utf-8")
 
         self.assertIn("### What the bootstrap SD describes", docs)
-        # Replacement varies the ligand set; parametric methods vary the energies.
-        self.assertIn("`replacement` changes which ligands are in the set", docs)
-        self.assertIn("SDs from different methods should not be compared", docs)
+        # Replacement resamples rows: ligands for ABFE, directed edges for RBFE.
+        self.assertIn(
+            "A row is one ligand for direct ABFE input and one directed edge for RBFE input",
+            docs,
+        )
+        self.assertIn("The SDs are not interchangeable estimates of one", docs)
+        self.assertIn("0.0001 (985 valid rounds)", docs)
+        # Only the expectations are guaranteed; R has no general direction.
+        self.assertIn("These results concern the mean over the rounds", docs)
+        self.assertIn("Correlation metrics have no general direction", docs)
+        # Claims corrected by the second audit of issues #11-#13 (S3, S4).
+        self.assertNotIn("`replacement` changes which ligands are in the set", docs)
+        self.assertNotIn("SDs from different methods should not be compared", docs)
+        self.assertNotIn("sits above the estimate", docs)
+        self.assertNotIn("noise weakens the association", docs)
         # Recommended reporting form names the method next to the SD.
         self.assertIn("(`network_parametric` bootstrap SD 0.063, 1,000 rounds)", docs)
 

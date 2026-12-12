@@ -163,43 +163,65 @@ for a random seed.
 ### What the bootstrap SD describes
 
 The methods vary different things, so their SDs answer different questions.
-`replacement` changes which ligands are in the set. Its SD estimates how much
-a metric would change with a different sample of ligands of the same size.
-`parametric` and `network_parametric` keep every ligand and redraw the
-calculated and experimental energies from the stated uncertainties. Their SD
-estimates how much a metric would change if the same ligands were recalculated
-and remeasured. An SD from one method is not a substitute for an SD from
-another, and SDs from different methods should not be compared.
+
+`replacement` resamples whole CSV rows and keeps the values on each row paired.
+A row is one ligand for direct ABFE input and one directed edge for RBFE input.
+Its SD describes how much a metric would vary across new datasets of the same
+size only if the rows are representative and effectively independent sampling
+units. RBFE edges that share ligands, or ligand values that come from one fitted
+network, can violate that assumption.
+
+`parametric` and `network_parametric` keep every row and redraw the calculated
+and experimental energies from the stated uncertainties. Their SD describes how
+much a metric would change if the same ligands were recalculated and remeasured
+with those uncertainties, given the observed values. It does not include
+systematic error, error in the supplied uncertainties, or variation from a
+different set of ligands.
+
+Comparing the SDs of different methods can show which source of variation is
+larger for a dataset. The SDs are not interchangeable estimates of one
+uncertainty, so do not report one in place of another.
 
 The four-ligand network in `examples/rbfe_to_abfe` shows the size of the
 difference. The `network_parametric` column comes from
 `network_parametric.yaml` with `R` also enabled. The `replacement` column
 comes from the same reconstructed ligand values (`calculated_abfe.csv`, zero
-experimental uncertainty) run as direct ABFE input. Both use 1,000 rounds and
-seed 2026.
+experimental uncertainty) run as direct ABFE input, so it resamples ligand rows
+and does not refit the network or redo the mean alignment in each round. Both
+use 1,000 rounds and seed 2026.
 
 | Metric | Estimate | `network_parametric` SD | `replacement` SD |
 |---|---:|---:|---:|
 | MAD (kJ/mol) | 0.032 | 0.063 | 0.012 |
 | RMSD (kJ/mol) | 0.040 | 0.072 | 0.012 |
-| R | 0.9999 | 0.0045 | 0.0001 |
+| R | 0.9999 | 0.0045 | 0.0001 (985 valid rounds) |
 
-The parametric methods also shift error magnitudes upward. Each round adds
-noise `e` to values whose residuals `d` already contain noise. For any
-zero-mean `e`, `E|d + e| >= |d|`, and `E[(d + e)^2] = d^2 + Var(e)`. The
-distribution of `MAD` and `RMSD` over the rounds therefore sits above the
-estimate, not around it. In 20,000 `network_parametric` rounds of the example,
-the mean `MAD` is 0.140 kJ/mol against an estimate of 0.032 kJ/mol, and the
-mean `RMSD` is 0.162 kJ/mol against 0.040 kJ/mol. Fewer than 2% of rounds fall
-below the estimate. Correlation metrics shift the other way, because noise
-weakens the association: the `R` estimate is 0.99989, the mean over the same
-rounds is 0.9960, and about 97% of rounds fall below the estimate.
+`R` is undefined in replacement rounds that draw the same ligand four times,
+which is why only 985 of its 1,000 rounds are valid. With four ligands there
+are only 35 distinct replacement samples, so these SD ratios illustrate the two
+sources of variation for this example and should not be generalized.
+
+The parametric methods raise the expected error magnitudes. Each round adds
+zero-mean noise `e` to the residuals `d`. For each ligand `E|d + e| >= |d|`
+(Jensen's inequality), so the mean `MAD` over the rounds is at least the
+estimate. For the residual vector `E||d + e|| >= ||d||`, so the mean `RMSD` is
+also at least the estimate. These results concern the mean over the rounds.
+They do not say what fraction of rounds lies above the estimate, and with zero
+uncertainties nothing changes. In 20,000 `network_parametric` rounds of the
+example, the mean `MAD` is 0.140 kJ/mol against an estimate of 0.032 kJ/mol,
+and the mean `RMSD` is 0.162 kJ/mol against 0.040 kJ/mol. Fewer than 2% of
+rounds fall below the estimate.
+
+Correlation metrics have no general direction: depending on the data, noise
+can raise or lower the mean `R`. In this example it lowers it. The `R` estimate
+is 0.99989, the mean over the same rounds is 0.9960, and about 97% of rounds
+fall below the estimate.
 
 Name the method and the number of rounds next to any reported SD, for example
 "MAD 0.032 kJ/mol (`network_parametric` bootstrap SD 0.063, 1,000 rounds)".
 Avoid writing "MAD = 0.03 ± 0.06 kJ/mol". That form implies a symmetric
-interval around the estimate, which the parametric distributions above do not
-support.
+interval around the estimate, which the skewed parametric distributions in
+this example do not support.
 
 ## Metric recommendations
 
