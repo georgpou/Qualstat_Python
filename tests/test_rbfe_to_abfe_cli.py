@@ -1,12 +1,19 @@
+"""Command-line tests for scripts/rbfe_to_abfe.py."""
+
 from __future__ import annotations
 
+import contextlib
+import io
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pandas as pd
 
-from tests.support import REPO_ROOT, run_python, write_csv
+from tests.support import REPO_ROOT, load_script_module, run_python, write_csv
+from tests.test_rbfe_to_abfe_reconstruction import HAS_CINNABAR
 
 
 NETWORK_HEADER = ["ligand_A", "ligand_B", "DDG_kJ_mol", "DDG_uncertainty_kJ_mol"]
@@ -78,6 +85,60 @@ class RbfeToAbfeCliTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertIn("Estimator: NumPy weighted least squares", completed.stdout)
             self.assertTrue(output.exists())
+
+    def test_cinnabar_mismatch_prints_one_warning_line_and_uses_numpy(self):
+        """A Cinnabar mismatch under auto prints one Warning: line and reports NumPy."""
+        # Run main() in-process with a Cinnabar fit that is off by 1e-3 kJ/mol
+        # for one ligand, so the fallback is tested without Cinnabar installed.
+        rbfe = load_script_module("rbfe_to_abfe.py", "rbfe_to_abfe_cli_warning_test")
+
+        def mismatched_fit(network):
+            calculated = rbfe._fit_network_numpy(network)
+            calculated.loc[0, "DG_calc_kJ_mol"] += 1.0e-3
+            return calculated
+
+        with tempfile.TemporaryDirectory() as directory:
+            network, experiment = self.write_inputs(Path(directory))
+            output = Path(directory) / "calculated_abfe.csv"
+            argv = ["rbfe_to_abfe.py", str(network), str(experiment), "-o", str(output)]
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with mock.patch.object(rbfe, "_fit_network_cinnabar", mismatched_fit), \
+                    mock.patch.object(sys, "argv", argv), \
+                    contextlib.redirect_stdout(stdout), \
+                    contextlib.redirect_stderr(stderr):
+                rbfe.main()
+
+            self.assertIn("Estimator: NumPy weighted least squares", stdout.getvalue())
+            lines = stderr.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, stderr.getvalue())
+            self.assertTrue(
+                lines[0].startswith(
+                    "Warning: Cinnabar energies disagree with the stable weighted fit"
+                ),
+                lines[0],
+            )
+            self.assertTrue(lines[0].endswith("Using NumPy weighted least squares instead."))
+            self.assertTrue(output.exists())
+
+    @unittest.skipUnless(HAS_CINNABAR, "OpenFreeEnergy Cinnabar is not installed")
+    def test_auto_falls_back_on_the_issue_11_chain_with_real_cinnabar(self):
+        """With real Cinnabar 0.6.1, the issue #11 chain falls back to NumPy."""
+        # At a 1e6 uncertainty ratio Cinnabar 0.6.1 is off by about 1e-5 kJ/mol,
+        # above the 1e-7 kJ/mol tolerance; auto must still succeed with NumPy.
+        with tempfile.TemporaryDirectory() as directory:
+            completed, output = self.run_cli(
+                Path(directory),
+                rows=[["A", "B", 1.0, 1.0e-6], ["B", "C", 2.0, 1.0]],
+                experimental=[["A", 0.0], ["B", 1.0], ["C", 3.0]],
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("Estimator: NumPy weighted least squares", completed.stdout)
+            self.assertRegex(
+                completed.stderr, r"^Warning: Cinnabar energies disagree[^\n]*\n$"
+            )
+            result = pd.read_csv(output).set_index("ligand")["DG_calc_kJ_mol"]
+            self.assertAlmostEqual(result["C"] - result["B"], 2.0, delta=1.0e-7)
 
     def test_cycle_length_below_three_returns_exit_code_two(self):
         with tempfile.TemporaryDirectory() as directory:

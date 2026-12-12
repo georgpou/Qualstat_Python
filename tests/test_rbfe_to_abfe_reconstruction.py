@@ -1,7 +1,11 @@
+"""Reconstruction tests for rbfe_to_abfe.analyze, its backends and the Cinnabar check."""
+
 from __future__ import annotations
 
 import math
 import unittest
+from unittest import mock
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -176,10 +180,12 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
             self.assertAlmostEqual(second, 2.0 * first, places=12)
 
     def test_three_ligand_chain_matches_analytic_fit_across_uncertainty_ratios(self):
+        """numpy and auto return the exact tree fit at every ratio; only cinnabar may reject."""
         # A-B-C is a tree, so its edge differences determine all energies
         # exactly, independent of weights. The formulas below independently
         # propagate both independent edge uncertainties through the zero-mean
-        # gauge.
+        # gauge. Both directions are covered: a loose B->C edge and, as in
+        # issue #11, a very precise A->B edge.
         experimental = pd.DataFrame(
             [["A", 0.0], ["B", 1.0], ["C", 3.0]],
             columns=["ligand", "DG_exp_kJ_mol"],
@@ -188,9 +194,16 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
         if HAS_CINNABAR:
             backends.append("cinnabar")
 
-        for sigma_bc in (1.0e-4, 1.0e-2, 1.0, 1.0e2, 1.0e4, 1.0e6, 1.0e8):
+        uncertainty_pairs = [
+            (1.0, sigma_bc)
+            for sigma_bc in (1.0e-4, 1.0e-2, 1.0, 1.0e2, 1.0e4, 1.0e6, 1.0e8)
+        ] + [
+            (sigma_ab, 1.0)
+            for sigma_ab in (1.0e-4, 1.0e-5, 1.0e-6, 1.0e-7, 1.0e-8, 1.0e-9)
+        ]
+        for sigma_ab, sigma_bc in uncertainty_pairs:
             network = pd.DataFrame(
-                [["A", "B", 1.0, 1.0], ["B", "C", 2.0, sigma_bc]],
+                [["A", "B", 1.0, sigma_ab], ["B", "C", 2.0, sigma_bc]],
                 columns=[
                     "ligand_A",
                     "ligand_B",
@@ -199,24 +212,33 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
                 ],
             )
             expected_sd = {
-                "A": math.hypot(2.0 / 3.0, sigma_bc / 3.0),
-                "B": math.hypot(1.0 / 3.0, sigma_bc / 3.0),
-                "C": math.hypot(1.0 / 3.0, 2.0 * sigma_bc / 3.0),
+                "A": math.hypot(2.0 * sigma_ab / 3.0, sigma_bc / 3.0),
+                "B": math.hypot(sigma_ab / 3.0, sigma_bc / 3.0),
+                "C": math.hypot(sigma_ab / 3.0, 2.0 * sigma_bc / 3.0),
             }
+            ratio = max(sigma_ab, sigma_bc) / min(sigma_ab, sigma_bc)
             for backend in backends:
-                with self.subTest(sigma_bc=sigma_bc, backend=backend):
+                with self.subTest(
+                    sigma_ab=sigma_ab, sigma_bc=sigma_bc, backend=backend
+                ):
                     try:
-                        result = self.rbfe.analyze(
-                            network, experimental, backend=backend
-                        )
-                    except ValueError as exc:
-                        # Cinnabar may lose precision at extreme ratios. It is
-                        # acceptable to reject that result, but NumPy's direct
-                        # solve and auto's NumPy fallback must resolve it.
-                        if backend == "numpy" or not HAS_CINNABAR:
+                        # auto may warn that it replaced Cinnabar with NumPy;
+                        # the returned values are checked below either way.
+                        with warnings.catch_warnings():
+                            warnings.simplefilter(
+                                "ignore", self.rbfe.CinnabarMismatchWarning
+                            )
+                            result = self.rbfe.analyze(
+                                network, experimental, backend=backend
+                            )
+                    except self.rbfe.CinnabarMismatchError:
+                        # Cinnabar solves through the normal matrix and loses
+                        # precision at large uncertainty ratios. Only an
+                        # explicit cinnabar request may stop on that; numpy
+                        # and auto must always return the exact tree fit.
+                        if backend != "cinnabar":
                             raise
-                        self.assertIn("Cinnabar fit is numerically unresolved", str(exc))
-                        self.assertGreaterEqual(sigma_bc, 1.0e6)
+                        self.assertGreater(ratio, 1.0e4)
                         continue
 
                     values = result.set_index("ligand")
@@ -281,6 +303,90 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
         candidate.loc[0, "DG_calc_uncertainty_kJ_mol"] *= 1.01
         with self.assertRaisesRegex(ValueError, "edge-propagated uncertainties"):
             self.rbfe._check_cinnabar_fit(candidate, stable_fit)
+
+
+    def fake_cinnabar(self, energy_error: float = 0.0, gauge_offset: float = 12.5):
+        """Patch the Cinnabar boundary with a shifted copy of the stable fit.
+
+        ``gauge_offset`` mimics Cinnabar's arbitrary zero point, which the check
+        must ignore. ``energy_error`` moves one ligand to mimic lost precision.
+        This lets the fallback run in the pip job, which has no Cinnabar.
+        """
+        def fit(network):
+            calculated = self.rbfe._fit_network_numpy(network)
+            calculated["DG_calc_kJ_mol"] += gauge_offset
+            calculated.loc[0, "DG_calc_kJ_mol"] += energy_error
+            return calculated
+
+        return mock.patch.object(self.rbfe, "_fit_network_cinnabar", fit)
+
+    def test_auto_warns_and_uses_numpy_when_cinnabar_disagrees(self):
+        """auto keeps the NumPy fit and warns when Cinnabar is off by 1e-3 kJ/mol."""
+        network, experimental = self.network(), self.experimental()
+        expected = self.rbfe.analyze(network, experimental, backend="numpy")
+
+        with self.fake_cinnabar(energy_error=1.0e-3):
+            with self.assertWarnsRegex(
+                self.rbfe.CinnabarMismatchWarning,
+                "Cinnabar energies disagree with the stable weighted fit",
+            ):
+                result = self.rbfe.analyze(network, experimental, backend="auto")
+
+        self.assertEqual(result.attrs["estimator"], "NumPy weighted least squares")
+        pd.testing.assert_frame_equal(result, expected)
+
+    def test_explicit_cinnabar_backend_rejects_a_mismatch(self):
+        """An explicit cinnabar request raises and points to auto or numpy."""
+        with self.fake_cinnabar(energy_error=1.0e-3):
+            with self.assertRaisesRegex(
+                self.rbfe.CinnabarMismatchError, "--backend auto or --backend numpy"
+            ):
+                self.rbfe.analyze(
+                    self.network(), self.experimental(), backend="cinnabar"
+                )
+
+    def test_matching_cinnabar_fit_is_kept_by_both_backends(self):
+        """A Cinnabar fit that differs only by a gauge offset is used without a warning."""
+        network, experimental = self.network(), self.experimental()
+        expected = self.rbfe.analyze(network, experimental, backend="numpy")
+        columns = ["ligand", "DG_exp_kJ_mol", "DG_calc_kJ_mol"]
+
+        for backend in ("auto", "cinnabar"):
+            with self.subTest(backend=backend), self.fake_cinnabar():
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", self.rbfe.CinnabarMismatchWarning)
+                    result = self.rbfe.analyze(network, experimental, backend=backend)
+                self.assertEqual(result.attrs["estimator"], "OpenFreeEnergy Cinnabar")
+                pd.testing.assert_frame_equal(
+                    result[columns], expected[columns], atol=1.0e-12, rtol=0.0
+                )
+
+    def test_incomplete_cinnabar_output_is_fatal_even_for_auto(self):
+        """Missing ligands in Cinnabar output are a structural error, not a mismatch."""
+        def fit(network):
+            return self.rbfe._fit_network_numpy(network).iloc[1:]
+
+        with mock.patch.object(self.rbfe, "_fit_network_cinnabar", fit):
+            with self.assertRaisesRegex(ValueError, "incomplete ligand fit") as caught:
+                self.rbfe.analyze(self.network(), self.experimental(), backend="auto")
+        self.assertNotIsInstance(caught.exception, self.rbfe.CinnabarMismatchError)
+
+    def test_condition_number_error_says_it_applies_to_every_backend(self):
+        """The condition-number stop names every backend, not only NumPy."""
+        # kappa = 1e10 exceeds the 1e9 limit; the check runs before Cinnabar.
+        network = pd.DataFrame(
+            [["A", "B", 1.0, 1.0e-10], ["B", "C", 2.0, 1.0]],
+            columns=["ligand_A", "ligand_B", "DDG_kJ_mol", "DDG_uncertainty_kJ_mol"],
+        )
+        experimental = pd.DataFrame(
+            [["A", 0.0], ["B", 1.0], ["C", 3.0]], columns=["ligand", "DG_exp_kJ_mol"]
+        )
+        for backend in ("numpy", "auto", "cinnabar"):
+            with self.subTest(backend=backend):
+                with self.assertRaisesRegex(
+                    ValueError, "numerically unsafe for every backend"
+                ):
+                    self.rbfe.analyze(network, experimental, backend=backend)
 
 
 if __name__ == "__main__":

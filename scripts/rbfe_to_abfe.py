@@ -7,7 +7,9 @@ import argparse
 from importlib.util import find_spec
 import math
 import os
+import sys
 import tempfile
+import warnings
 from pathlib import Path
 from typing import Sequence
 
@@ -49,6 +51,18 @@ CYCLE_EDGE_COLUMNS = [
 
 class CinnabarUnavailableError(RuntimeError):
     """Raised only when the optional OpenFreeEnergy backend cannot be imported."""
+
+
+class CinnabarMismatchError(ValueError):
+    """Raised when Cinnabar's numbers disagree with the stable weighted fit.
+
+    Only numeric disagreement uses this class, so ``auto`` can fall back to
+    NumPy. Structural problems in Cinnabar's output stay plain ``ValueError``.
+    """
+
+
+class CinnabarMismatchWarning(RuntimeWarning):
+    """Emitted when ``auto`` replaces a mismatched Cinnabar fit with NumPy."""
 
 
 def _require_columns(data: pd.DataFrame, required: set[str], name: str) -> None:
@@ -187,6 +201,11 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
     than forming normal equations whose condition number is squared. The
     returned operator maps the unweighted edge values directly to
     mean-centered ligand energies and has shape ``(n_ligands, n_edges)``.
+
+    ``analyze`` builds this fit before running any backend, so its stability
+    checks (finite weight ratios, full rank, condition number at most
+    ``MAX_WEIGHTED_CONDITION_NUMBER``) apply to NumPy and Cinnabar alike.
+    ``qualstat.py`` reuses the operator for its network bootstrap.
     """
     ligands = _network_ligands(network)
     ligand_index = {ligand: index for index, ligand in enumerate(ligands)}
@@ -206,8 +225,8 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
     relative_weights = uncertainties.min() / uncertainties
     if not np.isfinite(relative_weights).all() or np.any(relative_weights == 0.0):
         raise ValueError(
-            "The weighted RBFE fit is numerically unresolved: uncertainty "
-            "ratios exceed float64 precision"
+            "The weighted RBFE fit is numerically unresolved for every "
+            "backend: uncertainty ratios exceed float64 precision"
         )
     weighted_design = design * relative_weights[:, None]
 
@@ -226,14 +245,14 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
     )
     if singular_values[-1] <= rank_tolerance:
         raise ValueError(
-            "The weighted RBFE fit is numerically unresolved: reduced "
-            "incidence matrix is rank deficient"
+            "The weighted RBFE fit is numerically unresolved for every "
+            "backend: reduced incidence matrix is rank deficient"
         )
     condition_number = singular_values[0] / singular_values[-1]
     if condition_number > MAX_WEIGHTED_CONDITION_NUMBER:
         raise ValueError(
-            "The weighted RBFE fit is numerically unsafe: reduced incidence "
-            f"condition number {condition_number:.3g} exceeds "
+            "The weighted RBFE fit is numerically unsafe for every backend: "
+            f"reduced incidence condition number {condition_number:.3g} exceeds "
             f"{MAX_WEIGHTED_CONDITION_NUMBER:.3g}"
         )
 
@@ -297,7 +316,12 @@ def _check_cinnabar_fit(
     energies are centered before comparing. The tolerances are intentionally
     tight for the shared float64, kJ/mol calculation; uncertainties must agree
     as well because a plausible mean with a lost covariance is still unsafe.
+
+    Numeric disagreement raises ``CinnabarMismatchError``. Duplicate or missing
+    ligands raise a plain ``ValueError`` because they point to a broken
+    installation rather than lost precision, so no backend may ignore them.
     """
+    # Structural checks: fatal for every backend.
     if calculated["ligand"].duplicated().any():
         raise ValueError("Cinnabar returned duplicate ligand estimates")
     reference = stable_fit.set_index("ligand")
@@ -310,16 +334,21 @@ def _check_cinnabar_fit(
     observed_energy = observed["DG_calc_kJ_mol"].to_numpy(dtype=float).copy()
     reference_energy -= reference_energy.mean()
     observed_energy -= observed_energy.mean()
-    if not np.isfinite(observed_energy).all() or not np.allclose(
+    # Numeric checks: auto may replace the Cinnabar fit with NumPy on these.
+    if not np.isfinite(observed_energy).all():
+        raise CinnabarMismatchError("Cinnabar returned non-finite energies")
+    if not np.allclose(
         observed_energy,
         reference_energy,
         rtol=CINNABAR_ENERGY_RTOL,
         atol=CINNABAR_ENERGY_ATOL_KJ_MOL,
     ):
-        raise ValueError(
-            "Cinnabar fit is numerically unresolved or disagrees with the "
-            "stable weighted fit (mean-centered energies exceed the "
-            f"{CINNABAR_ENERGY_ATOL_KJ_MOL:.0e} kJ/mol absolute tolerance)"
+        largest = np.abs(observed_energy - reference_energy).max()
+        raise CinnabarMismatchError(
+            "Cinnabar energies disagree with the stable weighted fit: largest "
+            f"mean-centered difference {largest:.3g} kJ/mol (tolerance "
+            f"{CINNABAR_ENERGY_ATOL_KJ_MOL:.0e} kJ/mol absolute, "
+            f"{CINNABAR_ENERGY_RTOL:.0e} relative)"
         )
 
     reference_uncertainty = reference[
@@ -328,16 +357,19 @@ def _check_cinnabar_fit(
     observed_uncertainty = observed[
         "DG_calc_uncertainty_kJ_mol"
     ].to_numpy(dtype=float)
-    if not np.isfinite(observed_uncertainty).all() or not np.allclose(
+    if not np.isfinite(observed_uncertainty).all():
+        raise CinnabarMismatchError("Cinnabar returned non-finite uncertainties")
+    if not np.allclose(
         observed_uncertainty,
         reference_uncertainty,
         rtol=CINNABAR_UNCERTAINTY_RTOL,
         atol=0.0,
     ):
-        raise ValueError(
-            "Cinnabar fit is numerically unresolved or disagrees with the "
-            "stable weighted fit (edge-propagated uncertainties exceed the "
-            f"{CINNABAR_UNCERTAINTY_RTOL:.0e} relative tolerance)"
+        largest = np.abs(observed_uncertainty / reference_uncertainty - 1.0).max()
+        raise CinnabarMismatchError(
+            "Cinnabar uncertainties disagree with the stable weighted fit's "
+            f"edge-propagated uncertainties: largest relative difference "
+            f"{largest:.3g} (tolerance {CINNABAR_UNCERTAINTY_RTOL:.0e})"
         )
 
 
@@ -474,7 +506,14 @@ def cycle_closure_diagnostics(
 def analyze(
     network: pd.DataFrame, experimental: pd.DataFrame, backend: str = "auto"
 ) -> pd.DataFrame:
-    """Fit network energies and align their mean to the experimental mean."""
+    """Fit network energies and align their mean to the experimental mean.
+
+    ``backend`` is ``auto``, ``numpy`` or ``cinnabar``. ``auto`` uses Cinnabar
+    when it is installed and agrees with the stable NumPy fit; otherwise it
+    uses the NumPy fit and, on a numeric mismatch, emits a
+    ``CinnabarMismatchWarning``. ``cinnabar`` raises on a mismatch instead.
+    The estimator used is stored in ``result.attrs["estimator"]``.
+    """
     _validate_inputs(network, experimental)
     _check_connected(network)
     if backend not in {"auto", "numpy", "cinnabar"}:
@@ -484,21 +523,35 @@ def analyze(
     # NumPy result, it detects Cinnabar outputs that lose a weak but resolvable
     # edge or report an inconsistent covariance.
     stable_fit = _fit_network_numpy(network)
-    if backend == "numpy":
-        calculated = stable_fit
-        estimator = "NumPy weighted least squares"
-    elif backend == "cinnabar":
-        calculated = _fit_network_cinnabar(network)
-        _check_cinnabar_fit(calculated, stable_fit)
-        estimator = "OpenFreeEnergy Cinnabar"
-    else:
+    calculated = stable_fit
+    estimator = "NumPy weighted least squares"
+    if backend == "cinnabar":
+        cinnabar_fit = _fit_network_cinnabar(network)
         try:
-            calculated = _fit_network_cinnabar(network)
+            _check_cinnabar_fit(cinnabar_fit, stable_fit)
+        except CinnabarMismatchError as exc:
+            # An explicit request never falls back; point to the options that do.
+            raise CinnabarMismatchError(
+                f"{exc}. Use --backend auto or --backend numpy to get the "
+                "stable NumPy fit."
+            ) from exc
+        calculated = cinnabar_fit
+        estimator = "OpenFreeEnergy Cinnabar"
+    elif backend == "auto":
+        try:
+            cinnabar_fit = _fit_network_cinnabar(network)
+            _check_cinnabar_fit(cinnabar_fit, stable_fit)
         except CinnabarUnavailableError:
-            calculated = stable_fit
-            estimator = "NumPy weighted least squares"
+            pass
+        except CinnabarMismatchError as exc:
+            # The NumPy fit is valid, so keep it and say why Cinnabar was dropped.
+            warnings.warn(
+                f"{exc}. Using NumPy weighted least squares instead.",
+                CinnabarMismatchWarning,
+                stacklevel=2,
+            )
         else:
-            _check_cinnabar_fit(calculated, stable_fit)
+            calculated = cinnabar_fit
             estimator = "OpenFreeEnergy Cinnabar"
 
     # Join by ligand name, then fit the single undetermined additive constant.
@@ -579,7 +632,11 @@ def read_inputs(
 
 
 def main() -> None:
-    """Read CSV inputs, run the analysis, and write the requested CSV files."""
+    """Read CSV inputs, run the analysis, and write the requested CSV files.
+
+    A ``CinnabarMismatchWarning`` from ``auto`` is printed as one
+    ``Warning: ...`` line on stderr instead of Python's ``file:line`` format.
+    """
     parser = argparse.ArgumentParser(
         description="Reconstruct and mean-align ligand free energies from an RBFE network."
     )
@@ -590,7 +647,10 @@ def main() -> None:
         "--backend",
         choices=("auto", "numpy", "cinnabar"),
         default="auto",
-        help="network estimator (default: auto; prefer Cinnabar when installed)",
+        help=(
+            "network estimator (default: auto; Cinnabar when installed and "
+            "consistent with the NumPy fit, otherwise NumPy)"
+        ),
     )
     parser.add_argument(
         "--cycle-closure",
@@ -614,7 +674,17 @@ def main() -> None:
             (args.network_csv, args.experimental_csv), requested_paths
         )
         network, experimental = read_inputs(args.network_csv, args.experimental_csv)
-        result = analyze(network, experimental, backend=args.backend)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", CinnabarMismatchWarning)
+            result = analyze(network, experimental, backend=args.backend)
+        for warning in caught:
+            if issubclass(warning.category, CinnabarMismatchWarning):
+                print(f"Warning: {warning.message}", file=sys.stderr)
+            else:
+                # Leave unrelated warnings in Python's usual format.
+                warnings.showwarning(
+                    warning.message, warning.category, warning.filename, warning.lineno
+                )
         outputs = [(result, args.output)]
 
         if args.cycle_closure is not None:

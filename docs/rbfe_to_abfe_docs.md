@@ -27,17 +27,26 @@ mamba activate qualstat
 
 Do not install the unrelated PyPI package named `cinnabar`.
 
-The default `--backend auto` uses Cinnabar when its `FEMap` and `openff.units`
-imports are available; otherwise it uses the included NumPy
-weighted-least-squares implementation. Use `--backend cinnabar` or `--backend
-numpy` to require one implementation. An explicitly requested backend never
-silently falls back, and an installed-but-broken Cinnabar stack raises an
-error. Before accepting Cinnabar output, QualStat checks it against the stable
-NumPy fit for mean-centered energies and propagated uncertainties. A mismatch
-stops the analysis. `auto` falls back only when Cinnabar is unavailable.
-The terminal summary identifies the estimator used. Both implement the
-Gaussian maximum-likelihood model documented by
+Both backends implement the Gaussian maximum-likelihood model documented by
 [Cinnabar](https://cinnabar.openfree.energy/en/stable/concepts/estimators.html).
+The script always fits the network with the included NumPy weighted least
+squares first. That fit carries the stability check: a network whose weighted
+fit is rank deficient or has a condition number above `1e9` stops the
+analysis whichever backend you choose. Cinnabar output is then compared with
+the NumPy fit (mean-centered energies and propagated uncertainties, tolerances
+under "Statistical model"). Cinnabar 0.6.1 solves through the normal
+matrix, so it loses precision when edge uncertainties differ by about `1e5` or
+more, while the NumPy fit still resolves those networks.
+
+The default `--backend auto` uses Cinnabar when its `FEMap` and `openff.units`
+imports work and its result agrees with the NumPy fit. If Cinnabar is not
+installed, `auto` uses the NumPy fit. If Cinnabar disagrees, `auto` prints a
+`Warning:` line on stderr that gives the size of the mismatch and uses the NumPy
+fit. `--backend numpy` always uses the NumPy fit. `--backend cinnabar` never
+falls back: a mismatch stops the analysis with an error that suggests `auto`
+or `numpy`. Cinnabar output with duplicate or missing ligands, or an
+installed-but-broken Cinnabar stack, stops the analysis for every backend. The
+terminal summary names the estimator used.
 
 ## Input files
 
@@ -141,7 +150,7 @@ anchored at zero. The NumPy estimator scales the edge equations by
 `min(sigma) / sigma`, solves the reduced system directly with SVD, then
 subtracts the mean to set the gauge. It rejects numerically rank-deficient fits
 and fits whose weighted reduced incidence matrix has condition number above
-`1e9`. This avoids losing weak edges through a pseudoinverse of the normal
+`1e9`, for every backend. This avoids losing weak edges through a pseudoinverse of the normal
 matrix.
 
 The same fit builds a linear map from edge differences to zero-mean ligand
