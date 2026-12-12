@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import unittest
 from unittest import mock
@@ -199,7 +200,9 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
             for sigma_bc in (1.0e-4, 1.0e-2, 1.0, 1.0e2, 1.0e4, 1.0e6, 1.0e8)
         ] + [
             (sigma_ab, 1.0)
-            for sigma_ab in (1.0e-4, 1.0e-5, 1.0e-6, 1.0e-7, 1.0e-8, 1.0e-9)
+            # 2e-9 (kappa about 5e8) is the smallest value: 1e-9 gives
+            # kappa = 999999999.9999999, one rounding step from the 1e9 limit.
+            for sigma_ab in (1.0e-4, 1.0e-5, 1.0e-6, 1.0e-7, 1.0e-8, 2.0e-9)
         ]
         for sigma_ab, sigma_bc in uncertainty_pairs:
             network = pd.DataFrame(
@@ -384,9 +387,100 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
         for backend in ("numpy", "auto", "cinnabar"):
             with self.subTest(backend=backend):
                 with self.assertRaisesRegex(
-                    ValueError, "numerically unsafe for every backend"
+                    ValueError,
+                    "numerically unsafe: .*This applies to every backend",
                 ):
                     self.rbfe.analyze(network, experimental, backend=backend)
+
+    def test_energy_operator_message_names_no_backend(self):
+        """The shared fit is also used by QualStat, which has no backend option."""
+        network = pd.DataFrame(
+            [["A", "B", 1.0, 1.0e-10], ["B", "C", 2.0, 1.0]],
+            columns=["ligand_A", "ligand_B", "DDG_kJ_mol", "DDG_uncertainty_kJ_mol"],
+        )
+        with self.assertRaisesRegex(ValueError, "numerically unsafe") as caught:
+            self.rbfe._energy_operator(network)
+        self.assertNotIn("backend", str(caught.exception))
+
+    # Audit B1: precise edges B->C, C->D, D->B form a triangle with closure
+    # +1 kJ/mol (1e8 times their SD of 1e-8 kJ/mol); A joins only through the
+    # loose edge A->B. The exact fit spreads the closure over the triangle,
+    # (2/3, 2/3, -4/3), and fits A->B = 1 exactly. Before the roundoff check,
+    # the SVD fit leaked the closure into A->B (1.54 or 0.91 kJ/mol,
+    # depending on row order) while passing the condition-number limit.
+    B1_ROWS = (
+        ("C", "D", 1.0, 1.0e-8),
+        ("B", "C", 1.0, 1.0e-8),
+        ("A", "B", 1.0, 1.0),
+        ("D", "B", -1.0, 1.0e-8),
+    )
+    B1_EXPERIMENTAL = (("A", -1.0), ("B", 0.0), ("C", 1.0), ("D", 2.0))
+
+    def b1_networks(self, rows):
+        """Yield every row order of ``rows`` as a network DataFrame."""
+        for order in itertools.permutations(rows):
+            yield pd.DataFrame(
+                list(order),
+                columns=[
+                    "ligand_A",
+                    "ligand_B",
+                    "DDG_kJ_mol",
+                    "DDG_uncertainty_kJ_mol",
+                ],
+            )
+
+    def assert_fit_matches_edges(self, network, exact):
+        """Check every fitted edge difference against ``exact`` within 1e-7 kJ/mol."""
+        result = self.rbfe.analyze(
+            network,
+            pd.DataFrame(self.B1_EXPERIMENTAL, columns=["ligand", "DG_exp_kJ_mol"]),
+            backend="numpy",
+        ).set_index("ligand")["DG_calc_kJ_mol"]
+        for row in network.itertuples(index=False):
+            self.assertAlmostEqual(
+                result[row.ligand_B] - result[row.ligand_A],
+                exact[(row.ligand_A, row.ligand_B)],
+                delta=1.0e-7,
+            )
+
+    def test_inconsistent_precise_cycle_is_rejected_in_every_order(self):
+        """Audit B1: every backend refuses, whatever the row order."""
+        experimental = pd.DataFrame(
+            self.B1_EXPERIMENTAL, columns=["ligand", "DG_exp_kJ_mol"]
+        )
+        for order, network in enumerate(self.b1_networks(self.B1_ROWS)):
+            for backend in ("numpy", "auto", "cinnabar"):
+                with self.subTest(order=order, backend=backend):
+                    # The check runs before Cinnabar, so no install is needed.
+                    with self.assertRaisesRegex(
+                        ValueError, "closure error in precisely weighted cycles"
+                    ):
+                        self.rbfe.analyze(network, experimental, backend=backend)
+
+    def test_consistent_precise_cycle_is_accepted_and_accurate(self):
+        """The same high-kappa topology passes when its precise cycle closes."""
+        rows = list(self.B1_ROWS)
+        rows[3] = ("D", "B", -2.0, 1.0e-8)
+        exact = {("C", "D"): 1.0, ("B", "C"): 1.0, ("A", "B"): 1.0, ("D", "B"): -2.0}
+        for order, network in enumerate(self.b1_networks(rows)):
+            with self.subTest(order=order):
+                self.assert_fit_matches_edges(network, exact)
+
+    def test_inconsistent_cycle_with_moderate_weights_is_accepted(self):
+        """With an SD ratio of 1e3 the same closure is fitted accurately."""
+        rows = [
+            (a, b, value, 1.0 if sd == 1.0 else 1.0e-3)
+            for a, b, value, sd in self.B1_ROWS
+        ]
+        exact = {
+            ("C", "D"): 2.0 / 3.0,
+            ("B", "C"): 2.0 / 3.0,
+            ("A", "B"): 1.0,
+            ("D", "B"): -4.0 / 3.0,
+        }
+        for order, network in enumerate(self.b1_networks(rows)):
+            with self.subTest(order=order):
+                self.assert_fit_matches_edges(network, exact)
 
 
 if __name__ == "__main__":

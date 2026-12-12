@@ -31,8 +31,9 @@ Both backends implement the Gaussian maximum-likelihood model documented by
 [Cinnabar](https://cinnabar.openfree.energy/en/stable/concepts/estimators.html).
 The script always fits the network with the included NumPy weighted least
 squares first. That fit carries the stability check: a network whose weighted
-fit is rank deficient or has a condition number above `1e9` stops the
-analysis whichever backend you choose. Cinnabar output is then compared with
+fit is rank deficient, has a condition number above `1e9`, or fails the cycle
+roundoff check described under "Statistical model" stops the analysis whichever
+backend you choose. Cinnabar output is then compared with
 the NumPy fit (mean-centered energies and propagated uncertainties, tolerances
 under "Statistical model"). Cinnabar 0.6.1 solves through the normal
 matrix, so it loses precision when edge uncertainties differ by about `1e5` or
@@ -152,6 +153,31 @@ subtracts the mean to set the gauge. It rejects numerically rank-deficient fits
 and fits whose weighted reduced incidence matrix has condition number above
 `1e9`, for every backend. This avoids losing weak edges through a pseudoinverse of the normal
 matrix.
+
+A direct solve can still lose accuracy when very precise edges form a cycle
+that does not close. The closure error is then far larger than those edges'
+SDs, and float64 roundoff can move part of it into weakly connected edges. The
+size of the shift depends on the row order of the CSV. For example, a triangle
+with edge SDs of `1e-8` kJ/mol and a closure error of 1 kJ/mol, plus one loose
+edge with SD 1 kJ/mol, gave the loose edge 1.54 or 0.91 kJ/mol instead of
+1.00, depending on row order. The fit therefore estimates this shift with the
+first-order least-squares error term
+
+```text
+eps * kappa^2 * r_rms / s_max
+```
+
+where `eps` is float64 machine precision, `kappa` and `s_max` are the
+condition number and largest singular value of the weighted reduced matrix,
+and `r_rms` is the weighted residual norm combined with the typical residual of
+a bootstrap draw (see Higham, *Accuracy and Stability of Numerical Algorithms*,
+2nd ed., Theorem 20.1). If the estimate exceeds `1e-6` kJ/mol, the precision
+of the output CSVs, every backend stops with an error. Trees and cycles that
+close exactly have zero residual, so they are not affected by this check
+however large `kappa` is. The estimate is a heuristic: it can reject a fit that
+was accurate in practice, and it does not guarantee the accuracy of a fit it
+accepts. If the error appears, check the cycle closures of the most precise
+edges and whether their uncertainties are realistic.
 
 The same fit builds a linear map from edge differences to zero-mean ligand
 energies. Each output standard deviation is the norm of that ligand's row in

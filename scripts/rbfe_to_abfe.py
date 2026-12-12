@@ -29,6 +29,10 @@ KCAL_TO_KJ = 4.184
 # numbers than normal-equation pseudoinverses. Beyond this limit, reject the
 # result instead of returning values dominated by floating-point noise.
 MAX_WEIGHTED_CONDITION_NUMBER = 1.0e9
+# Largest accepted first-order roundoff (kJ/mol) from closure error in
+# precisely weighted cycles. 1e-6 kJ/mol matches the six decimals written to
+# the output CSVs. See _energy_operator for the estimate and its limits.
+MAX_FIT_ROUNDOFF_KJ_MOL = 1.0e-6
 CINNABAR_ENERGY_RTOL = 1.0e-8
 CINNABAR_ENERGY_ATOL_KJ_MOL = 1.0e-7
 CINNABAR_UNCERTAINTY_RTOL = 1.0e-7
@@ -204,8 +208,11 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
 
     ``analyze`` builds this fit before running any backend, so its stability
     checks (finite weight ratios, full rank, condition number at most
-    ``MAX_WEIGHTED_CONDITION_NUMBER``) apply to NumPy and Cinnabar alike.
-    ``qualstat.py`` reuses the operator for its network bootstrap.
+    ``MAX_WEIGHTED_CONDITION_NUMBER``, estimated cycle roundoff at most
+    ``MAX_FIT_ROUNDOFF_KJ_MOL``) apply to NumPy and Cinnabar alike.
+    ``qualstat.py`` reuses the operator for its network bootstrap. Error
+    messages stay backend-neutral because QualStat has no backend option;
+    ``analyze`` adds the backend qualification.
     """
     ligands = _network_ligands(network)
     ligand_index = {ligand: index for index, ligand in enumerate(ligands)}
@@ -225,8 +232,8 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
     relative_weights = uncertainties.min() / uncertainties
     if not np.isfinite(relative_weights).all() or np.any(relative_weights == 0.0):
         raise ValueError(
-            "The weighted RBFE fit is numerically unresolved for every "
-            "backend: uncertainty ratios exceed float64 precision"
+            "The weighted RBFE fit is numerically unresolved: uncertainty "
+            "ratios exceed float64 precision"
         )
     weighted_design = design * relative_weights[:, None]
 
@@ -245,15 +252,60 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
     )
     if singular_values[-1] <= rank_tolerance:
         raise ValueError(
-            "The weighted RBFE fit is numerically unresolved for every "
-            "backend: reduced incidence matrix is rank deficient"
+            "The weighted RBFE fit is numerically unresolved: reduced "
+            "incidence matrix is rank deficient"
         )
     condition_number = singular_values[0] / singular_values[-1]
     if condition_number > MAX_WEIGHTED_CONDITION_NUMBER:
         raise ValueError(
-            "The weighted RBFE fit is numerically unsafe for every backend: "
+            "The weighted RBFE fit is numerically unsafe: "
             f"reduced incidence condition number {condition_number:.3g} exceeds "
             f"{MAX_WEIGHTED_CONDITION_NUMBER:.3g}"
+        )
+
+    # Roundoff check for cycles that do not close (audit B1). Even a
+    # backward-stable least-squares solve has a first-order error term
+    # eps * kappa**2 * |r| / |X| when the weighted residual r is nonzero
+    # (Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed.,
+    # Thm 20.1). It appears when precisely weighted edges form a cycle whose
+    # closure error is large relative to their SDs: the closure then leaks
+    # into weakly coupled edges, and the result depends on the row order.
+    # Trees and exactly closing cycles have r = 0 and pass automatically.
+    # The other term of the bound, eps * kappa * |x|, is left to the
+    # condition-number limit above, so exact high-kappa trees stay accepted.
+    # This is a first-order estimate, not a guarantee.
+    uncertainty_scale = uncertainties.min()
+    weighted_values = (
+        network["DDG_kJ_mol"].to_numpy(dtype=float) * relative_weights
+    )
+    anchored_fit = right_vectors.T @ (
+        (left_vectors.T @ weighted_values) / singular_values
+    )
+    residual_norm = float(
+        np.linalg.norm(weighted_values - weighted_design @ anchored_fit)
+    )
+    # qualstat.py applies this operator to noisy edge draws. In whitened units
+    # each draw adds independent noise with SD uncertainty_scale to every row,
+    # and its projection on the (n_edges - n_ligands + 1)-dimensional residual
+    # space has expected squared norm redundant_edges * uncertainty_scale**2.
+    # Using the root-mean-square residual over the draws covers them too.
+    redundant_edges = len(network) - (len(ligands) - 1)
+    rms_residual = math.hypot(
+        residual_norm, math.sqrt(redundant_edges) * uncertainty_scale
+    )
+    roundoff = (
+        np.finfo(float).eps
+        * condition_number**2
+        * rms_residual
+        / singular_values[0]
+    )
+    if not math.isfinite(roundoff) or roundoff > MAX_FIT_ROUNDOFF_KJ_MOL:
+        raise ValueError(
+            "The weighted RBFE fit is numerically unsafe: closure error in "
+            "precisely weighted cycles can shift fitted energies by about "
+            f"{roundoff:.3g} kJ/mol through float64 roundoff (limit "
+            f"{MAX_FIT_ROUNDOFF_KJ_MOL:.0e} kJ/mol). Check the cycle closures "
+            "and the edge uncertainties"
         )
 
     # x = V S^-1 U.T diag(relative_weights) d is the anchored fit. Add the
@@ -522,7 +574,15 @@ def analyze(
     # Keep one stable reference fit for every backend. Besides providing the
     # NumPy result, it detects Cinnabar outputs that lose a weak but resolvable
     # edge or report an inconsistent covariance.
-    stable_fit = _fit_network_numpy(network)
+    try:
+        stable_fit = _fit_network_numpy(network)
+    except ValueError as exc:
+        # Inputs were validated above, so every error here is numerical. The
+        # stable fit runs before any backend, so it stops all of them.
+        raise ValueError(
+            f"{exc}. This applies to every backend, because the stable NumPy "
+            "fit runs first"
+        ) from exc
     calculated = stable_fit
     estimator = "NumPy weighted least squares"
     if backend == "cinnabar":

@@ -191,6 +191,40 @@ class QualStatNetworkBootstrapTests(unittest.TestCase):
         self.assertAlmostEqual(float(metric_line.split()[2]), 0.0, delta=1e-12)
         self.assertEqual(int(metric_line.split()[3]), config.bootstrap_rounds)
 
+    def test_inconsistent_precise_cycle_stops_the_cli(self):
+        """Audit B1: QualStat refuses the network instead of writing wrong metrics."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            settings, network, experiment = self.write_case(
+                directory, experimental_uncertainty=False
+            )
+            # Precise triangle B, C, D with closure +1 kJ/mol; A joins loosely.
+            write_csv(
+                network,
+                ["ligand_A", "ligand_B", "DDG_kJ_mol", "DDG_uncertainty_kJ_mol"],
+                [
+                    ["C", "D", 1.0, 1.0e-8],
+                    ["B", "C", 1.0, 1.0e-8],
+                    ["A", "B", 1.0, 1.0],
+                    ["D", "B", -1.0, 1.0e-8],
+                ],
+            )
+            write_csv(
+                experiment,
+                ["ligand", "DG_exp_kJ_mol"],
+                [["A", -1.0], ["B", 0.0], ["C", 1.0], ["D", 2.0]],
+            )
+            completed = run_python(
+                [str(REPO_ROOT / "scripts" / "qualstat.py"), str(settings)],
+                cwd=directory,
+            )
+            report_written = (directory / "report.log").exists()
+
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("closure error in precisely weighted cycles", completed.stderr)
+        self.assertNotIn("backend", completed.stderr)
+        self.assertFalse(report_written)
+
     def test_repeated_fixed_operator_matches_explicit_weighted_refits_and_covariance(self):
         """Match explicit weighted refits, covariance, and metric SDs."""
         with tempfile.TemporaryDirectory() as temporary:
