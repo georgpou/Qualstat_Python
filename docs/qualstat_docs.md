@@ -160,6 +160,47 @@ uncertainties. For raw RBFE data, cycle closure uses the original input values
 and uncertainties. `random_seed` reproduces the same draws; set it to `null`
 for a random seed.
 
+### What the bootstrap SD describes
+
+The methods vary different things, so their SDs answer different questions.
+`replacement` changes which ligands are in the set. Its SD estimates how much
+a metric would change with a different sample of ligands of the same size.
+`parametric` and `network_parametric` keep every ligand and redraw the
+calculated and experimental energies from the stated uncertainties. Their SD
+estimates how much a metric would change if the same ligands were recalculated
+and remeasured. An SD from one method is not a substitute for an SD from
+another, and SDs from different methods should not be compared.
+
+The four-ligand network in `examples/rbfe_to_abfe` shows the size of the
+difference. The `network_parametric` column comes from
+`network_parametric.yaml` with `R` also enabled. The `replacement` column
+comes from the same reconstructed ligand values (`calculated_abfe.csv`, zero
+experimental uncertainty) run as direct ABFE input. Both use 1,000 rounds and
+seed 2026.
+
+| Metric | Estimate | `network_parametric` SD | `replacement` SD |
+|---|---:|---:|---:|
+| MAD (kJ/mol) | 0.032 | 0.063 | 0.012 |
+| RMSD (kJ/mol) | 0.040 | 0.072 | 0.012 |
+| R | 0.9999 | 0.0045 | 0.0001 |
+
+The parametric methods also shift error magnitudes upward. Each round adds
+noise `e` to values whose residuals `d` already contain noise. For any
+zero-mean `e`, `E|d + e| >= |d|`, and `E[(d + e)^2] = d^2 + Var(e)`. The
+distribution of `MAD` and `RMSD` over the rounds therefore sits above the
+estimate, not around it. In 20,000 `network_parametric` rounds of the example,
+the mean `MAD` is 0.140 kJ/mol against an estimate of 0.032 kJ/mol, and the
+mean `RMSD` is 0.162 kJ/mol against 0.040 kJ/mol. Fewer than 2% of rounds fall
+below the estimate. Correlation metrics shift the other way, because noise
+weakens the association: the `R` estimate is 0.99989, the mean over the same
+rounds is 0.9960, and about 97% of rounds fall below the estimate.
+
+Name the method and the number of rounds next to any reported SD, for example
+"MAD 0.032 kJ/mol (`network_parametric` bootstrap SD 0.063, 1,000 rounds)".
+Avoid writing "MAD = 0.03 ± 0.06 kJ/mol". That form implies a symmetric
+interval around the estimate, which the parametric distributions above do not
+support.
+
 ## Metric recommendations
 
 ### Direct ABFE comparisons

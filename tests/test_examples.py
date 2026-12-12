@@ -130,6 +130,17 @@ class QualStatExampleTests(unittest.TestCase):
         self.assertNotIn("qualstat-python", readme + qualstat_docs + rbfe_docs)
         self.assertIn("cinnabar=0.6.1", environment)
 
+    def test_qualstat_docs_explain_what_each_bootstrap_sd_describes(self):
+        """The bootstrap docs keep the issue #12 explanation of SD meaning and reporting."""
+        docs = (REPO_ROOT / "docs" / "qualstat_docs.md").read_text(encoding="utf-8")
+
+        self.assertIn("### What the bootstrap SD describes", docs)
+        # Replacement varies the ligand set; parametric methods vary the energies.
+        self.assertIn("`replacement` changes which ligands are in the set", docs)
+        self.assertIn("SDs from different methods should not be compared", docs)
+        # Recommended reporting form names the method next to the SD.
+        self.assertIn("(`network_parametric` bootstrap SD 0.063, 1,000 rounds)", docs)
+
     def test_rbfe_to_abfe_example_runs_and_matches_committed_tables(self):
         source = REPO_ROOT / "examples" / "rbfe_to_abfe"
         with tempfile.TemporaryDirectory() as directory:
