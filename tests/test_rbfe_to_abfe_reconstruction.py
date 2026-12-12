@@ -311,7 +311,7 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
             self.rbfe._check_cinnabar_fit(candidate, stable_fit)
 
     def test_numeric_cinnabar_errors_fall_back_under_strict_floating_point(self):
-        """NaN, infinity and SD-only errors are mismatches in both modes (audit S6).
+        """NaN, infinity and SD-only errors are mismatches in both modes.
 
         Under ``np.errstate(all="raise")`` a mismatch must still be classified
         as ``CinnabarMismatchError``, not surface as ``FloatingPointError``.
@@ -406,7 +406,7 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
                 self.rbfe.analyze(
                     self.network(), self.experimental(), backend="cinnabar"
                 )
-        # CLI flags belong to the command line, not the Python API (audit M2).
+        # CLI flags belong to the command line, not the Python API.
         self.assertNotIn("--backend", str(caught.exception))
 
     def test_matching_cinnabar_fit_is_kept_by_both_backends(self):
@@ -464,7 +464,7 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
             self.rbfe._energy_operator(network)
         self.assertNotIn("backend", str(caught.exception))
 
-    # Audit B1: precise edges B->C, C->D, D->B form a triangle with closure
+    # Precise edges B->C, C->D, D->B form a triangle with closure
     # +1 kJ/mol (1e8 times their SD of 1e-8 kJ/mol); A joins only through the
     # loose edge A->B. The exact fit spreads the closure over the triangle,
     # (2/3, 2/3, -4/3), and fits A->B = 1 exactly. Before the roundoff check,
@@ -506,7 +506,7 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
             )
 
     def test_inconsistent_precise_cycle_is_rejected_in_every_order(self):
-        """Audit B1: every backend refuses, whatever the row order."""
+        """Every backend refuses the inconsistent precise cycle, whatever the row order."""
         experimental = pd.DataFrame(
             self.B1_EXPERIMENTAL, columns=["ligand", "DG_exp_kJ_mol"]
         )
@@ -527,6 +527,31 @@ class RbfeToAbfeReconstructionTests(unittest.TestCase):
         for order, network in enumerate(self.b1_networks(rows)):
             with self.subTest(order=order):
                 self.assert_fit_matches_edges(network, exact)
+
+    def test_roundoff_limit_separates_nearby_triangle_sds(self):
+        """The roundoff check rejects and accepts on either side of its limit.
+
+        With the inconsistent triangle at SD 2.5e-5 kJ/mol the estimate is
+        about 1.07e-6 kJ/mol (above the 1e-6 limit); at SD 3e-5 it is about
+        7.4e-7. The margins (7% and 26%) are far larger than differences
+        between linear algebra libraries. A loosened limit or a dropped
+        residual term would make the first case pass.
+        """
+        for triangle_sd, rejected in ((2.5e-5, True), (3.0e-5, False)):
+            # Keep the loose bridge A->B at SD 1; only the triangle changes.
+            rows = [
+                (a, b, value, 1.0 if (a, b) == ("A", "B") else triangle_sd)
+                for a, b, value, _ in self.B1_ROWS
+            ]
+            for order, network in enumerate(self.b1_networks(rows)):
+                with self.subTest(triangle_sd=triangle_sd, order=order):
+                    if rejected:
+                        with self.assertRaisesRegex(
+                            ValueError, "closure error in precisely weighted cycles"
+                        ):
+                            self.rbfe._energy_operator(network)
+                    else:
+                        self.rbfe._energy_operator(network)
 
     def test_inconsistent_cycle_with_moderate_weights_is_accepted(self):
         """With an SD ratio of 1e3 the same closure is fitted accurately."""

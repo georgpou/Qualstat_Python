@@ -263,7 +263,7 @@ def _energy_operator(network: pd.DataFrame) -> tuple[list[object], np.ndarray]:
             f"{MAX_WEIGHTED_CONDITION_NUMBER:.3g}"
         )
 
-    # Roundoff check for cycles that do not close (audit B1). Even a
+    # Roundoff check for cycles that do not close. Even a
     # backward-stable least-squares solve has a first-order error term
     # eps * kappa**2 * |r| / |X| when the weighted residual r is nonzero
     # (Higham, Accuracy and Stability of Numerical Algorithms, 2nd ed.,
@@ -375,7 +375,7 @@ def _check_cinnabar_fit(
     installation rather than lost precision, so neither backend that calls
     Cinnabar (``auto`` or ``cinnabar``) may ignore them.
     """
-    # Structural checks: fatal for every backend.
+    # Structural checks: fatal for both modes that call Cinnabar (auto and cinnabar).
     if calculated["ligand"].duplicated().any():
         raise ValueError("Cinnabar returned duplicate ligand estimates")
     reference = stable_fit.set_index("ligand")
@@ -740,7 +740,8 @@ def main() -> None:
         default="auto",
         help=(
             "network estimator (default: auto; Cinnabar when installed and "
-            "consistent with the NumPy fit, otherwise NumPy)"
+            "consistent with the NumPy fit, otherwise NumPy; a broken "
+            "Cinnabar installation or a Cinnabar error stops the run)"
         ),
     )
     parser.add_argument(

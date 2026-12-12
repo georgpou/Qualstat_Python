@@ -170,9 +170,12 @@ class QualStatExampleTests(unittest.TestCase):
         self.assertIn("The SDs are not interchangeable estimates of one", docs)
         self.assertIn("0.0001 (985 valid rounds)", docs)
         # Only the expectations are guaranteed; R has no general direction.
-        self.assertIn("These results concern the mean over the rounds", docs)
+        self.assertIn("These results concern the expected value over repeated draws", docs)
         self.assertIn("Correlation metrics have no general direction", docs)
-        # Claims corrected by the second audit of issues #11-#13 (S3, S4).
+        # Superseded claims: SD ratios name no physical source, and Jensen's
+        # inequality bounds the expected value, not a finite mean over rounds.
+        self.assertNotIn("can show which source of variation is", docs)
+        self.assertNotIn("the mean `MAD` over the rounds is at least", docs)
         self.assertNotIn("`replacement` changes which ligands are in the set", docs)
         self.assertNotIn("SDs from different methods should not be compared", docs)
         self.assertNotIn("sits above the estimate", docs)
@@ -181,36 +184,54 @@ class QualStatExampleTests(unittest.TestCase):
         self.assertIn("(`network_parametric` bootstrap SD 0.063, 1,000 rounds)", docs)
 
     def test_rbfe_to_abfe_example_runs_and_matches_committed_tables(self):
+        """A fresh run reproduces the committed example tables and run.log.
+
+        Only the two input CSVs are copied, so every compared table and the
+        terminal output must come from this run. The temporary directory mirrors
+        the repository layout and the command uses the same relative paths as
+        the committed run, so stdout must equal run.log line for line. NumPy is
+        forced because the estimator line depends on whether Cinnabar exists.
+        """
         source = REPO_ROOT / "examples" / "rbfe_to_abfe"
+        expected_log = (source / "run.log").read_text(encoding="utf-8")
+        expected = {
+            name: pd.read_csv(source / name)
+            for name in (
+                "calculated_abfe.csv",
+                "calculated_abfe_cycle_closure.csv",
+                "calculated_abfe_cycle_closure_edges.csv",
+            )
+        }
         with tempfile.TemporaryDirectory() as directory:
-            copied = Path(directory) / "rbfe_to_abfe"
-            shutil.copytree(source, copied)
-            run_log = (copied / "run.log").read_text(encoding="utf-8")
-            expected_main = pd.read_csv(copied / "calculated_abfe.csv")
-            expected_cycles = pd.read_csv(copied / "calculated_abfe_cycle_closure.csv")
-            expected_edges = pd.read_csv(copied / "calculated_abfe_cycle_closure_edges.csv")
+            root = Path(directory)
+            example = root / "examples" / "rbfe_to_abfe"
+            example.mkdir(parents=True)
+            for name in ("network.csv", "experimental.csv"):
+                shutil.copy(source / name, example / name)
             completed = run_python(
                 [
                     str(REPO_ROOT / "scripts" / "rbfe_to_abfe.py"),
-                    str(copied / "network.csv"),
-                    str(copied / "experimental.csv"),
+                    "examples/rbfe_to_abfe/network.csv",
+                    "examples/rbfe_to_abfe/experimental.csv",
                     "-o",
-                    str(copied / "calculated_abfe.csv"),
+                    "examples/rbfe_to_abfe/calculated_abfe.csv",
                     "--cycle-closure",
                     "4",
+                    "--backend",
+                    "numpy",
                 ],
-                cwd=REPO_ROOT,
+                cwd=root,
             )
-            actual_main = pd.read_csv(copied / "calculated_abfe.csv")
-            actual_cycles = pd.read_csv(copied / "calculated_abfe_cycle_closure.csv")
-            actual_edges = pd.read_csv(copied / "calculated_abfe_cycle_closure_edges.csv")
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            # A missing file fails here instead of silently matching a copy.
+            actual = {name: pd.read_csv(example / name) for name in expected}
 
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("Cycles detected: 7", completed.stdout)
-        self.assertIn("Largest normalized closure error: 0.331295", run_log)
-        pd.testing.assert_frame_equal(actual_main, expected_main, check_exact=False, rtol=1e-10, atol=1e-10)
-        pd.testing.assert_frame_equal(actual_cycles, expected_cycles, check_exact=False, rtol=1e-10, atol=1e-10)
-        pd.testing.assert_frame_equal(actual_edges, expected_edges, check_exact=False, rtol=1e-10, atol=1e-10)
+        self.assertEqual(completed.stdout, expected_log)
+        for name, table in expected.items():
+            with self.subTest(table=name):
+                pd.testing.assert_frame_equal(
+                    actual[name], table, check_exact=False, rtol=1e-10, atol=1e-10
+                )
 
 
 if __name__ == "__main__":

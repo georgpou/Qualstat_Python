@@ -36,8 +36,8 @@ roundoff check described under "Statistical model" stops the analysis whichever
 backend you choose. Cinnabar output is then compared with
 the NumPy fit (mean-centered energies and propagated uncertainties, tolerances
 under "Statistical model"). Cinnabar 0.6.1 solves through the normal
-matrix, so it loses precision when edge uncertainties differ by large factors,
-while the NumPy fit still resolves those networks. On the three-ligand chain in
+matrix, so it can lose precision when edge uncertainties differ by large
+factors, while the NumPy fit may still resolve those networks. On the three-ligand chain in
 the tests, discrepancies above the tolerance appeared at uncertainty ratios
 around `1e5`. The exact point depends on the network topology, the edge order
 and the linear algebra library.

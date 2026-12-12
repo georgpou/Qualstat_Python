@@ -139,7 +139,7 @@ class RbfeToAbfeCliTests(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_cli_mismatch_error_names_flags_and_keeps_earlier_warnings(self):
-        """A failed run still prints warnings raised before it (audits M2, M3)."""
+        """A failed run still prints warnings raised before it."""
         rbfe = load_script_module("rbfe_to_abfe.py", "rbfe_to_abfe_cli_failure_test")
 
         def warning_then_mismatch(network):

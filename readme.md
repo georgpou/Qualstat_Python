@@ -46,8 +46,8 @@ conda activate qualstat
 Do not run `pip install cinnabar`; that PyPI name belongs to an unrelated
 package. The default `--backend auto` uses OpenFreeEnergy Cinnabar when it is
 installed and its result agrees with the included mathematically equivalent
-NumPy weighted-least-squares implementation. When Cinnabar is not installed,
-`auto` uses the NumPy fit silently; when Cinnabar's numbers disagree, it uses
+NumPy weighted-least-squares implementation. When either top-level package
+(`cinnabar` or `openff`) is missing, `auto` uses the NumPy fit silently; when Cinnabar's numbers disagree, it uses
 the NumPy fit and prints a warning. A broken Cinnabar installation or a
 Cinnabar error stops the analysis. Select `--backend cinnabar` or
 `--backend numpy` when a workflow must require one implementation. The terminal

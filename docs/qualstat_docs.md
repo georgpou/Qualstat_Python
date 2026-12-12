@@ -178,8 +178,11 @@ with those uncertainties, given the observed values. It does not include
 systematic error, error in the supplied uncertainties, or variation from a
 different set of ligands.
 
-Comparing the SDs of different methods can show which source of variation is
-larger for a dataset. The SDs are not interchangeable estimates of one
+Comparing the SDs of different methods shows which resampling procedure
+produces more spread for the observed data. The ratio does not identify a
+physical source of variation: measurement noise alone makes residuals differ
+between ligands, so `replacement` gives a nonzero SD even when every ligand has
+the same true error. The SDs are not interchangeable estimates of one
 uncertainty, so do not report one in place of another.
 
 The four-ligand network in `examples/rbfe_to_abfe` shows the size of the
@@ -198,15 +201,18 @@ use 1,000 rounds and seed 2026.
 
 `R` is undefined in replacement rounds that draw the same ligand four times,
 which is why only 985 of its 1,000 rounds are valid. With four ligands there
-are only 35 distinct replacement samples, so these SD ratios illustrate the two
-sources of variation for this example and should not be generalized.
+are only 35 distinct replacement samples, so these SD ratios describe this
+example only and should not be generalized.
 
 The parametric methods raise the expected error magnitudes. Each round adds
-zero-mean noise `e` to the residuals `d`. For each ligand `E|d + e| >= |d|`
-(Jensen's inequality), so the mean `MAD` over the rounds is at least the
-estimate. For the residual vector `E||d + e|| >= ||d||`, so the mean `RMSD` is
-also at least the estimate. These results concern the mean over the rounds.
-They do not say what fraction of rounds lies above the estimate, and with zero
+zero-mean noise `e` to the residuals `d`. For each row (a ligand, or an edge
+for direct RBFE input) `E|d + e| >= |d|` (Jensen's inequality), so the expected
+`MAD` over repeated draws is at least the estimate. For the residual vector
+`E||d + e|| >= ||d||`, so the expected `RMSD` is also at least the estimate.
+These results concern the expected value over repeated draws. The mean of a
+finite number of rounds can still fall below the estimate, especially with few
+rounds or uncertainties that are small compared with the residuals. They do not
+say what fraction of rounds lies above the estimate, and with zero
 uncertainties nothing changes. In 20,000 `network_parametric` rounds of the
 example, the mean `MAD` is 0.140 kJ/mol against an estimate of 0.032 kJ/mol,
 and the mean `RMSD` is 0.162 kJ/mol against 0.040 kJ/mol. Fewer than 2% of

@@ -192,7 +192,7 @@ class QualStatNetworkBootstrapTests(unittest.TestCase):
         self.assertEqual(int(metric_line.split()[3]), config.bootstrap_rounds)
 
     def test_inconsistent_precise_cycle_stops_the_cli(self):
-        """Audit B1: QualStat refuses the network instead of writing wrong metrics."""
+        """QualStat refuses an unsafe network fit instead of writing wrong metrics."""
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             settings, network, experiment = self.write_case(
