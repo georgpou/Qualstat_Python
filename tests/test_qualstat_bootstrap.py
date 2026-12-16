@@ -145,5 +145,51 @@ class QualStatBootstrapTests(unittest.TestCase):
         self.assertTrue(math.isnan(result.bootstrap_sd))
 
 
+    def test_constant_input_leaves_r_slope_inter_and_regularized_mad_undefined(self):
+        constant = (-31.9, -31.9, -31.9)
+        varied = (-31.6, -28.6, -25.6)
+
+        # A constant input has no correlation to give, whichever side it is on.
+        for name in ("R", "r2"):
+            self.assertTrue(
+                math.isnan(self.qs.evaluate_metric(name, constant, varied, None)), name
+            )
+            self.assertTrue(
+                math.isnan(self.qs.evaluate_metric(name, varied, constant, None)), name
+            )
+        # The regression of calculated on experimental has no slope or intercept
+        # when its predictor, the experimental side, is constant.
+        for name in ("slope", "inter", "multi"):
+            self.assertTrue(
+                math.isnan(self.qs.evaluate_metric(name, varied, constant, None)), name
+            )
+
+    def test_constant_resamples_do_not_count_as_valid_bootstraps(self):
+        data = self.qs.Dataset(
+            ligand_a=("A", "B", "C"),
+            ligand_b=None,
+            calculated=(-31.9, -28.9, -25.9),
+            calculated_uncertainty=(0.0, 0.0, 0.0),
+            experimental=(-31.6, -28.6, -25.6),
+            experimental_uncertainty=(0.0, 0.0, 0.0),
+        )
+
+        results = self.qs.run_statistics(
+            data,
+            metric_names=("R", "r2", "slope", "inter", "MAD"),
+            rounds=1000,
+            seed=2026,
+            multiplier=1.645,
+        )
+        by_name = {result.name: result for result in results}
+
+        # Every sample with two or more distinct ligands has R = 1, so a sample
+        # that reuses one ligand has no correlation to give and must not count.
+        for name in ("R", "r2", "slope", "inter"):
+            self.assertLess(by_name[name].valid_bootstraps, 1000, name)
+            self.assertEqual(by_name[name].bootstrap_sd, 0.0, name)
+        self.assertEqual(by_name["MAD"].valid_bootstraps, 1000)
+
+
 if __name__ == "__main__":
     unittest.main()

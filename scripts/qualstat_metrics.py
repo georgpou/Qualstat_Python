@@ -73,7 +73,21 @@ def _lower_median(values: Sequence[float]) -> float:
     return ordered[(len(ordered) - 1) // 2]
 
 
+def _is_constant(values: Sequence[float]) -> bool:
+    """True when every value is the same number up to floating-point rounding.
+
+    Copies of one value can still differ in the last bits once the mean is
+    subtracted, which made a constant input look like variation.
+    """
+    highest = max(values)
+    lowest = min(values)
+    scale = max(1.0, abs(highest), abs(lowest))
+    return highest - lowest <= 1e-12 * scale
+
+
 def _pearson(x: Sequence[float], y: Sequence[float]) -> float:
+    if _is_constant(x) or _is_constant(y):
+        return math.nan
     mean_x = _mean(x)
     mean_y = _mean(y)
     sum_xx = math.fsum((value - mean_x) ** 2 for value in x)
@@ -83,6 +97,8 @@ def _pearson(x: Sequence[float], y: Sequence[float]) -> float:
 
 
 def _slope(calculated: Sequence[float], experimental: Sequence[float]) -> float:
+    if _is_constant(experimental):
+        return math.nan
     mean_calculated = _mean(calculated)
     mean_experimental = _mean(experimental)
     covariance = math.fsum(
